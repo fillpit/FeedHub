@@ -81,6 +81,7 @@ export interface WebsiteRssConfig {
   fetchInterval: number;
   rssDescription?: string;
   favicon?: string;
+  userId?: string;
   createdAt: string;
   updatedAt: string;
 }

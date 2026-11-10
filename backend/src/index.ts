@@ -17,8 +17,17 @@ import dynamicRoutesRouter, { handleDynamicFeed } from "./routes/dynamic-routes"
 import websiteRssRouter, { handleWebsiteFeed } from "./routes/website-rss";
 import authCredentialsRouter from "./routes/auth-credentials";
 import npmPackagesRouter from "./routes/npm-packages";
+import mcpRouter from "./routes/mcp";
+import apiTokensRouter from "./routes/api-tokens";
+import { verifyApiToken } from "./services/api-token";
 
-const app = new Hono();
+export interface AppEnv {
+  Variables: {
+    user?: { id: string; username: string; role: string };
+  };
+}
+
+const app = new Hono<AppEnv>();
 
 app.use("*", logger());
 app.use("*", cors({
@@ -97,10 +106,14 @@ app.get("/health", (c) => c.json({ status: "ok" }));
 app.get("/api/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
 
 
-// JWT 鉴权中间件：保护所有 /api/* 路由（auth 和 health 已在上方注册，不受影响）
+// JWT / API Token 统一鉴权中间件：保护所有 /api/* 路由（auth、health、sub、mcp 独立放行）
 app.use("/api/*", async (c, next) => {
   const reqPath = c.req.path;
-  if (reqPath.startsWith("/api/dynamic/sub/") || reqPath.startsWith("/api/website/sub/")) {
+  if (
+    reqPath.startsWith("/api/dynamic/sub/") ||
+    reqPath.startsWith("/api/website/sub/") ||
+    reqPath.startsWith("/api/mcp")
+  ) {
     await next();
     return;
   }
@@ -110,11 +123,24 @@ app.use("/api/*", async (c, next) => {
   const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : queryToken;
 
   if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; username: string };
-      c.req.raw.headers.set("X-User-Id", decoded.userId);
-    } catch {
-      return c.json({ error: "Token 无效或已过期" }, 401);
+    if (token.startsWith("fh_")) {
+      const user = verifyApiToken(token);
+      if (!user) {
+        return c.json({ error: "API 令牌无效或已过期" }, 401);
+      }
+      c.set("user", user);
+      c.req.raw.headers.set("X-User-Id", user.id);
+      c.req.raw.headers.set("X-User-Role", user.role);
+    } else {
+      try {
+        const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; username: string; role?: string };
+        const user = { id: decoded.userId, username: decoded.username, role: decoded.role || "user" };
+        c.set("user", user);
+        c.req.raw.headers.set("X-User-Id", decoded.userId);
+        c.req.raw.headers.set("X-User-Role", decoded.role || "user");
+      } catch {
+        return c.json({ error: "Token 无效或已过期" }, 401);
+      }
     }
   } else {
     return c.json({ error: "未授权，请先登录" }, 401);
@@ -126,7 +152,7 @@ app.use("/api/*", async (c, next) => {
 import settingsRouter from "./routes/settings";
 import usersRouter from "./routes/users";
 
-// API 路由（受 JWT 保护）
+// API 路由（受鉴权保护）
 app.route("/api/ai", aiRouter);
 app.route("/api/plugins", pluginsRouter);
 app.route("/api/audit", auditRouter);
@@ -135,13 +161,15 @@ app.route("/api/backups", backupsRouter);
 app.route("/api/settings", settingsRouter);
 app.route("/api/users", usersRouter);
 
-// FeedHub 路由（受 JWT 保护）
+// FeedHub 路由（受鉴权保护）
 import feedSettingsRouter from "./routes/feed-settings";
 app.route("/api/dynamic-routes", dynamicRoutesRouter);
 app.route("/api/website-rss", websiteRssRouter);
 app.route("/api/auth-credentials", authCredentialsRouter);
 app.route("/api/npm-packages", npmPackagesRouter);
 app.route("/api/feed-settings", feedSettingsRouter);
+app.route("/api/tokens", apiTokensRouter);
+app.route("/api/mcp", mcpRouter);
 
 // 获取当前登录用户信息
 app.get("/api/me", (c) => {

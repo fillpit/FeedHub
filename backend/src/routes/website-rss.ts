@@ -10,11 +10,27 @@ import { fetchSiteMeta } from "../services/site-meta";
 
 const router = new Hono();
 
+// 辅助函数：获取当前登录用户
+function getCurrentUser(c: import("hono").Context) {
+  const user = c.get("user") as { id: string; username: string; role: string } | undefined;
+  if (user) return user;
+  const userId = c.req.header("X-User-Id");
+  const userRole = c.req.header("X-User-Role") || "user";
+  if (userId) return { id: userId, username: "", role: userRole };
+  return null;
+}
+
 // ─── CRUD ────────────────────────────────────────────────────────────────────
 
 router.get("/", (c) => {
   const db = getDb();
-  const rows = db.prepare("SELECT * FROM website_rss_configs ORDER BY createdAt DESC").all() as WebsiteRssConfig[];
+  const user = getCurrentUser(c);
+  let rows: WebsiteRssConfig[];
+  if (!user || user.role === "admin") {
+    rows = db.prepare("SELECT * FROM website_rss_configs ORDER BY createdAt DESC").all() as WebsiteRssConfig[];
+  } else {
+    rows = db.prepare("SELECT * FROM website_rss_configs WHERE userId = ? OR userId IS NULL ORDER BY createdAt DESC").all(user.id) as WebsiteRssConfig[];
+  }
   return c.json(rows.map(deserialize));
 });
 
@@ -25,6 +41,7 @@ router.get("/:id", (c) => {
 });
 
 router.post("/", async (c) => {
+  const user = getCurrentUser(c);
   const body = await c.req.json<WebsiteRssCreate>();
   if (!body.title) return c.json({ error: "网站名称不能为空" }, 400);
   if (!body.url) return c.json({ error: "网站 URL 不能为空" }, 400);
@@ -33,8 +50,8 @@ router.post("/", async (c) => {
   const key = body.key?.trim() || nanoid(8);
   const stmt = db.prepare(`
     INSERT INTO website_rss_configs
-      (key, title, url, selector, renderMode, authCredentialId, fetchInterval, rssDescription, favicon)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (key, title, url, selector, renderMode, authCredentialId, fetchInterval, rssDescription, favicon, userId)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const result = stmt.run(
     key, body.title, body.url,
@@ -44,6 +61,7 @@ router.post("/", async (c) => {
     body.fetchInterval ?? 60,
     body.rssDescription ?? null,
     body.favicon ?? null,
+    user?.id ?? null,
   );
 
   const created = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(result.lastInsertRowid) as WebsiteRssConfig;
@@ -52,7 +70,13 @@ router.post("/", async (c) => {
 
 router.put("/:id", async (c) => {
   const id = c.req.param("id");
-  if (!findOrNull(id)) return c.json({ error: "配置不存在" }, 404);
+  const existing = findOrNull(id);
+  if (!existing) return c.json({ error: "配置不存在" }, 404);
+
+  const user = getCurrentUser(c);
+  if (user && user.role !== "admin" && existing.userId && existing.userId !== user.id) {
+    return c.json({ error: "无权操作该配置（归属其他用户）" }, 403);
+  }
 
   const body = await c.req.json<WebsiteRssUpdate>();
   const updates: string[] = [];
@@ -84,7 +108,14 @@ router.put("/:id", async (c) => {
 
 router.delete("/:id", (c) => {
   const id = c.req.param("id");
-  if (!findOrNull(id)) return c.json({ error: "配置不存在" }, 404);
+  const existing = findOrNull(id);
+  if (!existing) return c.json({ error: "配置不存在" }, 404);
+
+  const user = getCurrentUser(c);
+  if (user && user.role !== "admin" && existing.userId && existing.userId !== user.id) {
+    return c.json({ error: "无权操作该配置（归属其他用户）" }, 403);
+  }
+
   getDb().prepare("DELETE FROM website_rss_configs WHERE id = ?").run(id);
   return c.json({ success: true });
 });

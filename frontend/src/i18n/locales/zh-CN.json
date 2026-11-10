@@ -179,6 +179,7 @@
     "appearance": "外观设置",
     "ai": "AI 助手",
     "security": "账号安全",
+    "mcp": "API 密钥 & MCP",
     "notification": "通知设置",
     "notificationDesc": "配置各种第三方通知渠道，以及选择在何种事件发生时发送通知",
     "notifyChannels": "推送通知渠道",

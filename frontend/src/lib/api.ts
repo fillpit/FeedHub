@@ -641,7 +641,26 @@ export const api = {
   getFeedSettings: () => request<Record<string, string>>("/feed-settings"),
   updateFeedSettings: (data: Record<string, string>) => request<Record<string, string>>("/feed-settings", { method: "PUT", body: JSON.stringify(data) }),
   testPushNotification: (type: "bark" | "feishu", payload: Record<string, string>) => request<{ success: boolean; error?: string }>("/feed-settings/test-push", { method: "POST", body: JSON.stringify({ type, payload }) }),
+
+  // API Tokens & MCP
+  getApiTokens: () => request<ApiTokenItem[]>("/tokens"),
+  createApiToken: (data: { name: string; expiresDays?: number }) =>
+    request<{ success: boolean; token: string; record: ApiTokenItem }>("/tokens", { method: "POST", body: JSON.stringify(data) }),
+  deleteApiToken: (id: string) => request<{ success: boolean }>(`/tokens/${id}`, { method: "DELETE" }),
+  getMcpSettings: () => request<{ mcp_enable_npm_install: boolean }>("/tokens/mcp-settings"),
+  updateMcpSettings: (data: { mcp_enable_npm_install: boolean }) =>
+    request<{ success: boolean; mcp_enable_npm_install: boolean }>("/tokens/mcp-settings", { method: "PUT", body: JSON.stringify(data) }),
 };
+
+export interface ApiTokenItem {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  userId: string;
+  lastUsedAt?: string | null;
+  createdAt: string;
+  expiresAt?: string | null;
+}
 
 // 测试服务器连接（不需要 token）
 export async function testServerConnection(serverUrl: string): Promise<{ ok: boolean; error?: string }> {

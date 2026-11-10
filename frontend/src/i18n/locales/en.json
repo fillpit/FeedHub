@@ -179,6 +179,7 @@
     "appearance": "Appearance",
     "ai": "AI Assistant",
     "security": "Security",
+    "mcp": "API Keys & MCP",
     "notification": "Notification Settings",
     "notificationDesc": "Configure third-party notification channels and subscribe to specific system event alerts.",
     "notifyChannels": "Notification Channels",

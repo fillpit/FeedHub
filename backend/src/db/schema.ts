@@ -109,6 +109,19 @@ function initSchema(db: Database.Database) {
       createdAt TEXT NOT NULL DEFAULT (datetime('now')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    -- API 令牌表 (用于外部 MCP / 长期 API 访问)
+    CREATE TABLE IF NOT EXISTS api_tokens (
+      id          TEXT PRIMARY KEY,
+      name        TEXT NOT NULL,
+      tokenHash   TEXT NOT NULL UNIQUE,
+      tokenPrefix TEXT NOT NULL,
+      userId      TEXT NOT NULL,
+      lastUsedAt  TEXT,
+      createdAt   TEXT NOT NULL DEFAULT (datetime('now')),
+      expiresAt   TEXT,
+      FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE
+    );
   `);
 
   // 数据库迁移：其他需要保留的表如果有新增字段可以在这里通过 try catch 处理
@@ -120,6 +133,18 @@ function initSchema(db: Database.Database) {
 
   try {
     db.exec("UPDATE users SET role = 'admin' WHERE username = 'admin'");
+  } catch {
+    // 忽略错误
+  }
+
+  try {
+    db.exec("ALTER TABLE website_rss_configs ADD COLUMN userId TEXT");
+  } catch {
+    // 字段已存在，忽略错误
+  }
+
+  try {
+    db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('mcp_enable_npm_install', '0')").run();
   } catch {
     // 忽略错误
   }
