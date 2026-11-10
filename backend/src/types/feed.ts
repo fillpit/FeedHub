@@ -74,6 +74,7 @@ export interface WebsiteRssConfig {
   selector: WebsiteRssSelector;
   renderMode: "static" | "rendered";
   authCredentialId?: number;
+  headers?: Record<string, string>;
   lastContent?: string;
   lastFetchTime?: string;
   lastFetchStatus?: "success" | "failure";
@@ -91,7 +92,7 @@ export type WebsiteRssUpdate = Partial<WebsiteRssCreate>;
 
 // ─── 授权凭证 ────────────────────────────────────────────────────────────────
 
-export type AuthType = "cookie" | "token" | "basic";
+export type AuthType = "cookie" | "token" | "basic" | "headers";
 
 export interface AuthCredential {
   id: number;

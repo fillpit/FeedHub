@@ -5,6 +5,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { WebsiteRssConfig, WebsiteRssCreate, WebsiteRssSelector, SelectorField, AuthCredential } from "@/types/feed";
 import { websiteRssApi, authCredentialApi } from "@/lib/feed-api";
 import SelectorDebugger from "./SelectorDebugger";
+import HeadersEditor from "./HeadersEditor";
 
 interface Props {
   config: WebsiteRssConfig | null;
@@ -29,6 +30,8 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
   const [rssDescription, setRssDescription] = useState(config?.rssDescription ?? "");
   const [fetchInterval, setFetchInterval] = useState(config?.fetchInterval ?? 60);
   const [authCredentialId, setAuthCredentialId] = useState<number | undefined>(config?.authCredentialId);
+  const [headers, setHeaders] = useState<Record<string, string>>(config?.headers ?? {});
+  const [showHeaders, setShowHeaders] = useState<boolean>(() => !!(config?.headers && Object.keys(config.headers).length > 0));
   const [selector, setSelector] = useState<WebsiteRssSelector>(config?.selector ?? defaultSelector());
   const [credentials, setCredentials] = useState<AuthCredential[]>([]);
   const [debuggerOpen, setDebuggerOpen] = useState(false);
@@ -46,6 +49,8 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
       setTitle(config.title); setUrl(config.url); setKey(config.key);
       setRssDescription(config.rssDescription ?? ""); setFetchInterval(config.fetchInterval);
       setSelector(config.selector); setAuthCredentialId(config.authCredentialId);
+      setHeaders(config.headers ?? {});
+      setShowHeaders(!!(config.headers && Object.keys(config.headers).length > 0));
       setFavicon(config.favicon ?? "");
     }
   }, [config]);
@@ -82,7 +87,18 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
     if (!title.trim() || !url.trim()) return;
     setIsSaving(true);
     try {
-      const data: WebsiteRssCreate = { key, title, url, selector, renderMode: "static", fetchInterval, rssDescription, authCredentialId, favicon };
+      const data: WebsiteRssCreate = {
+        key,
+        title,
+        url,
+        selector,
+        renderMode: "static",
+        fetchInterval,
+        rssDescription,
+        authCredentialId,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        favicon,
+      };
       if (isNew) {
         await websiteRssApi.create(data);
       } else if (config) {
@@ -188,6 +204,30 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
         </div>
       </div>
 
+      {/* 自定义请求头（任务专属覆盖） */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <label className="text-xs font-medium text-tx-secondary">
+            自定义请求头（任务专属覆盖）
+          </label>
+          <button
+            type="button"
+            onClick={() => setShowHeaders(!showHeaders)}
+            className="text-xs text-accent-primary hover:underline"
+          >
+            {showHeaders ? "收起" : (Object.keys(headers).length > 0 ? `已配置 (${Object.keys(headers).length})` : "展开配置")}
+          </button>
+        </div>
+        {showHeaders && (
+          <div className="p-3 rounded-lg border border-app-border bg-app-bg/50 space-y-2">
+            <p className="text-[11px] text-tx-tertiary">
+              为当前任务单独配置请求头（例如 Referer, User-Agent, X-Requested-With 等）。若与授权凭证冲突，以此处为准。
+            </p>
+            <HeadersEditor headers={headers} onChange={setHeaders} />
+          </div>
+        )}
+      </div>
+
       <div className="border-t border-app-border pt-4">
         <div className="flex items-center justify-between mb-3">
           <h4 className="text-xs font-semibold text-tx-primary">解析规则配置</h4>
@@ -256,9 +296,16 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
             initialUrl={url}
             initialSelector={selector}
             initialAuthId={authCredentialId}
-            onApply={(newSelector, newAuthId) => {
+            initialHeaders={headers}
+            onApply={(newSelector, newAuthId, newHeaders) => {
               setSelector(newSelector);
               setAuthCredentialId(newAuthId);
+              if (newHeaders !== undefined) {
+                setHeaders(newHeaders);
+                if (Object.keys(newHeaders).length > 0) {
+                  setShowHeaders(true);
+                }
+              }
             }}
             onClose={() => setDebuggerOpen(false)}
           />

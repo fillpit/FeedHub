@@ -83,7 +83,7 @@ export class ChromeFetcher {
   /**
    * 使用 Chrome 的远程调试接口抓取一个页面的 HTML 内容（扁平化单连接 CDP 协议实现）
    */
-  async fetch(url: string): Promise<string> {
+  async fetch(url: string, headers?: Record<string, string>): Promise<string> {
     const globalObj = globalThis as unknown as { WebSocket?: new (url: string) => SimpleWebSocket };
     const WS = globalObj.WebSocket;
     if (!WS) {
@@ -185,11 +185,26 @@ export class ChromeFetcher {
           // 3. 在会话中启用 Page 并导航
           await sendCmd("Page.enable");
           
+          let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+          if (headers) {
+            for (const [k, v] of Object.entries(headers)) {
+              if (k.toLowerCase() === "user-agent" && v) {
+                userAgent = v;
+                break;
+              }
+            }
+          }
+
           try {
-            await sendCmd("Network.setUserAgentOverride", {
-              userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            });
+            await sendCmd("Network.setUserAgentOverride", { userAgent });
           } catch {}
+
+          if (headers && Object.keys(headers).length > 0) {
+            try {
+              await sendCmd("Network.enable");
+              await sendCmd("Network.setExtraHTTPHeaders", { headers });
+            } catch {}
+          }
 
           await sendCmd("Page.navigate", { url });
         } catch (err) {

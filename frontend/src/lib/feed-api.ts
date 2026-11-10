@@ -89,7 +89,7 @@ export const websiteRssApi = {
 
   // 调试
   debug: (id: number) => req<ScrapeResult>(`/website-rss/${id}/debug`, { method: "POST" }),
-  debugAdHoc: (data: { url: string; selector: import("@/types/feed").WebsiteRssSelector; authCredentialId?: number }) =>
+  debugAdHoc: (data: { url: string; selector: import("@/types/feed").WebsiteRssSelector; authCredentialId?: number; headers?: Record<string, string> }) =>
     req<ScrapeResult>("/website-rss/debug-ad-hoc", { method: "POST", body: json(data) }),
   refresh: (id: number) => req<{ success: boolean; itemCount?: number; error?: string }>(`/website-rss/${id}/refresh`, { method: "POST" }),
   fetchMeta: (url: string) =>

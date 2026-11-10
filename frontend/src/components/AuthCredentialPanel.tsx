@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AuthCredential, AuthCredentialCreate, AuthCredentialUpdate, AuthType } from "@/types/feed";
 import { authCredentialApi } from "@/lib/feed-api";
+import HeadersEditor from "./HeadersEditor";
 
 export default function AuthCredentialPanel() {
   const [credentials, setCredentials] = useState<AuthCredential[]>([]);
@@ -95,7 +96,7 @@ function CredentialCard({ credential, onEdit, onDelete }: {
   onDelete: (id: number) => void;
 }) {
   const typeLabels: Record<AuthType, string> = {
-    cookie: "Cookie", token: "Token", basic: "Basic Auth",
+    cookie: "Cookie", token: "Token", basic: "Basic Auth", headers: "自定义请求头",
   };
 
   return (
@@ -207,16 +208,19 @@ function CredentialForm({ credential, onClose, onSave }: {
               <option value="cookie">Cookie</option>
               <option value="token">Bearer Token</option>
               <option value="basic">Basic Auth</option>
+              <option value="headers">自定义请求头 (Headers)</option>
             </select>
           </div>
           <div className="space-y-3 p-3 rounded-lg border border-app-border bg-app-bg/50">
-            <div className="flex items-center justify-between">
-              <p className="text-[11px] font-medium text-tx-tertiary uppercase tracking-wider">凭证值</p>
-              <button onClick={() => setShowValues(!showValues)} className="text-[11px] text-tx-tertiary hover:text-tx-primary flex items-center gap-1">
-                {showValues ? <EyeOff size={11} /> : <Eye size={11} />}
-                {showValues ? "隐藏" : "显示"}
-              </button>
-            </div>
+            {authType !== "headers" && (
+              <div className="flex items-center justify-between">
+                <p className="text-[11px] font-medium text-tx-tertiary uppercase tracking-wider">凭证值</p>
+                <button onClick={() => setShowValues(!showValues)} className="text-[11px] text-tx-tertiary hover:text-tx-primary flex items-center gap-1">
+                  {showValues ? <EyeOff size={11} /> : <Eye size={11} />}
+                  {showValues ? "隐藏" : "显示"}
+                </button>
+              </div>
+            )}
             {authType === "cookie" && (
               <CredInput label="Cookie 字符串" field="cookie" value={cred.cookie ?? ""} onChange={(v) => updateCred("cookie", v)} show={showValues} multiline />
             )}
@@ -228,6 +232,17 @@ function CredentialForm({ credential, onClose, onSave }: {
                 <CredInput label="用户名" field="username" value={cred.username ?? ""} onChange={(v) => updateCred("username", v)} show />
                 <CredInput label="密码" field="password" value={cred.password ?? ""} onChange={(v) => updateCred("password", v)} show={showValues} />
               </>
+            )}
+            {authType === "headers" && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-tx-tertiary mb-1">
+                  配置用于抓取或请求的 HTTP 标头（例如 Referer, User-Agent, X-API-Key 等）：
+                </p>
+                <HeadersEditor
+                  headers={cred}
+                  onChange={(newHeaders) => setCred(newHeaders)}
+                />
+              </div>
             )}
           </div>
         </div>

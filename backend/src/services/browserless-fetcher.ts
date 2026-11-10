@@ -16,13 +16,17 @@ export class BrowserlessFetcher {
   /**
    * 使用 Browserless 抓取一个页面的 HTML 内容
    */
-  async fetch(targetUrl: string): Promise<string> {
+  async fetch(targetUrl: string, headers?: Record<string, string>): Promise<string> {
     console.log(`[BrowserlessFetcher] Fetching via Browserless (${this.url}): ${targetUrl}`);
     const endpoint = `${this.url}/content?token=${this.token}`;
+    const payload: Record<string, unknown> = { url: targetUrl, waitFor: 3000, blockAds: true };
+    if (headers && Object.keys(headers).length > 0) {
+      payload.setExtraHTTPHeaders = headers;
+    }
     const res = await globalThis.fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: targetUrl, waitFor: 3000, blockAds: true }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(30000),
     });
 

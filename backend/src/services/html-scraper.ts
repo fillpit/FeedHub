@@ -152,7 +152,7 @@ export async function fetchHtml(
     try {
       log(`尝试使用 Cloudflare Kitesurf 抓取: ${url}`);
       const fetcher = new KitesurfFetcher(kitesurfUrl, kitesurfToken);
-      const res = await fetcher.fetch(url);
+      const res = await fetcher.fetch(url, 30000, headers);
       log(`Cloudflare Kitesurf 抓取成功`);
       return res;
     } catch (err: unknown) {
@@ -167,7 +167,7 @@ export async function fetchHtml(
     try {
       log(`尝试使用 CloakBrowser 抓取: ${url}`);
       const fetcher = new ChromeFetcher(cloakUrl);
-      const res = await fetcher.fetch(url);
+      const res = await fetcher.fetch(url, headers);
       log(`CloakBrowser 抓取成功`);
       return res;
     } catch (err: unknown) {
@@ -183,7 +183,7 @@ export async function fetchHtml(
     try {
       log(`尝试使用 Lightpanda 抓取: ${url}`);
       const fetcher = new ChromeFetcher(lightpandaUrl);
-      const res = await fetcher.fetch(url);
+      const res = await fetcher.fetch(url, headers);
       log(`Lightpanda 抓取成功`);
       return res;
     } catch (err: unknown) {
@@ -198,7 +198,7 @@ export async function fetchHtml(
     try {
       log(`尝试使用 Chrome CDP 抓取: ${url}`);
       const fetcher = new ChromeFetcher(cdpUrl);
-      const res = await fetcher.fetch(url);
+      const res = await fetcher.fetch(url, headers);
       log(`Chrome CDP 抓取成功`);
       return res;
     } catch (err: unknown) {
@@ -213,7 +213,7 @@ export async function fetchHtml(
     try {
       log(`尝试使用 Browserless 抓取: ${url}`);
       const fetcher = new BrowserlessFetcher(browserlessUrl, browserlessToken);
-      const res = await fetcher.fetch(url);
+      const res = await fetcher.fetch(url, headers);
       log(`Browserless 抓取成功`);
       return res;
     } catch (err: unknown) {
@@ -447,6 +447,22 @@ export function buildAuthHeaders(credential: Record<string, string>, authType: s
     case "basic": {
       const encoded = Buffer.from(`${credential.username ?? ""}:${credential.password ?? ""}`).toString("base64");
       return { Authorization: `Basic ${encoded}` };
+    }
+    case "headers": {
+      if (typeof credential.headers === "string") {
+        try {
+          return JSON.parse(credential.headers);
+        } catch {
+          return {};
+        }
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(credential)) {
+        if (k && v && typeof v === "string") {
+          headers[k] = v;
+        }
+      }
+      return headers;
     }
     default:
       return {};

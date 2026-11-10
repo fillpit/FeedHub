@@ -78,6 +78,7 @@ function initSchema(db: Database.Database) {
       selector   TEXT NOT NULL DEFAULT '{}',
       renderMode TEXT NOT NULL DEFAULT 'static',
       authCredentialId INTEGER,
+      headers    TEXT,
       lastContent    TEXT,
       lastFetchTime  TEXT,
       lastFetchStatus TEXT,
@@ -139,6 +140,12 @@ function initSchema(db: Database.Database) {
 
   try {
     db.exec("ALTER TABLE website_rss_configs ADD COLUMN userId TEXT");
+  } catch {
+    // 字段已存在，忽略错误
+  }
+
+  try {
+    db.exec("ALTER TABLE website_rss_configs ADD COLUMN headers TEXT");
   } catch {
     // 字段已存在，忽略错误
   }

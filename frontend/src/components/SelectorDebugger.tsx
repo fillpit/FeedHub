@@ -6,12 +6,14 @@ import { WebsiteRssSelector, SelectorField, ScrapeResult, AuthCredential, FeedIt
 import { websiteRssApi, authCredentialApi } from "@/lib/feed-api";
 import { cn } from "@/lib/utils";
 import DiagnosticReport from "./DiagnosticReport";
+import HeadersEditor from "./HeadersEditor";
 
 interface Props {
   initialUrl: string;
   initialSelector: WebsiteRssSelector;
   initialAuthId?: number;
-  onApply?: (selector: WebsiteRssSelector, authId?: number) => void;
+  initialHeaders?: Record<string, string>;
+  onApply?: (selector: WebsiteRssSelector, authId?: number, headers?: Record<string, string>) => void;
   onClose: () => void;
 }
 
@@ -24,10 +26,11 @@ const defaultSelector = (): WebsiteRssSelector => ({
   date: { selector: "", extractType: "text" },
 });
 
-export default function SelectorDebugger({ initialUrl, initialSelector, initialAuthId, onApply, onClose }: Props) {
+export default function SelectorDebugger({ initialUrl, initialSelector, initialAuthId, initialHeaders, onApply, onClose }: Props) {
   const [url, setUrl] = useState(initialUrl);
   const [selector, setSelector] = useState<WebsiteRssSelector>({ ...defaultSelector(), ...initialSelector });
   const [authId, setAuthId] = useState<number | undefined>(initialAuthId);
+  const [headers, setHeaders] = useState<Record<string, string>>(initialHeaders ?? {});
   const [credentials, setCredentials] = useState<AuthCredential[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<ScrapeResult | null>(null);
@@ -75,6 +78,7 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
         url,
         selector,
         authCredentialId: authId,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
       });
       setResult(res);
       if (res.error) {
@@ -91,7 +95,7 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
     } finally {
       setIsRunning(false);
     }
-  }, [url, selector, authId]);
+  }, [url, selector, authId, headers]);
 
   const toggleItem = (idx: number) => {
     setExpandedItems((prev) => {
@@ -103,7 +107,7 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
 
   const handleApply = () => {
     if (onApply) {
-      onApply(selector, authId);
+      onApply(selector, authId, headers);
     }
     onClose();
   };
@@ -150,6 +154,17 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
                 <option key={c.id} value={c.id}>{c.name} ({c.authType})</option>
               ))}
             </select>
+          </div>
+
+          {/* Custom Headers */}
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-semibold text-tx-secondary uppercase tracking-wider">
+              自定义请求头（任务专属覆盖）
+            </label>
+            <HeadersEditor
+              headers={headers}
+              onChange={setHeaders}
+            />
           </div>
 
           <hr className="border-app-border" />

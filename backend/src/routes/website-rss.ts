@@ -50,14 +50,15 @@ router.post("/", async (c) => {
   const key = body.key?.trim() || nanoid(8);
   const stmt = db.prepare(`
     INSERT INTO website_rss_configs
-      (key, title, url, selector, renderMode, authCredentialId, fetchInterval, rssDescription, favicon, userId)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (key, title, url, selector, renderMode, authCredentialId, headers, fetchInterval, rssDescription, favicon, userId)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const result = stmt.run(
     key, body.title, body.url,
     JSON.stringify(body.selector ?? {}),
     body.renderMode ?? "static",
     body.authCredentialId ?? null,
+    body.headers ? JSON.stringify(body.headers) : null,
     body.fetchInterval ?? 60,
     body.rssDescription ?? null,
     body.favicon ?? null,
@@ -88,6 +89,7 @@ router.put("/:id", async (c) => {
     ["selector", body.selector !== undefined ? JSON.stringify(body.selector) : undefined],
     ["renderMode", body.renderMode],
     ["authCredentialId", body.authCredentialId],
+    ["headers", body.headers !== undefined ? (body.headers ? JSON.stringify(body.headers) : null) : undefined],
     ["fetchInterval", body.fetchInterval],
     ["rssDescription", body.rssDescription],
     ["favicon", body.favicon],
@@ -138,7 +140,12 @@ router.post("/fetch-meta", async (c) => {
 
 router.post("/debug-ad-hoc", async (c) => {
   try {
-    const body = await c.req.json<{ url: string; selector: import("../types/feed").WebsiteRssSelector; authCredentialId?: number }>();
+    const body = await c.req.json<{
+      url: string;
+      selector: import("../types/feed").WebsiteRssSelector;
+      authCredentialId?: number;
+      headers?: Record<string, string>;
+    }>();
     if (!body.url) return c.json({ error: "网站 URL 不能为空" }, 400);
     if (!body.selector) return c.json({ error: "选择器配置不能为空" }, 400);
 
@@ -151,8 +158,9 @@ router.post("/debug-ad-hoc", async (c) => {
         authHeaders = await buildAuthHeaders(credential, cred.authType);
       }
     }
+    const finalHeaders = { ...authHeaders, ...(body.headers || {}) };
 
-    const result = await scrapeWebsite({ url: body.url, selector: body.selector, authHeaders, debug: true });
+    const result = await scrapeWebsite({ url: body.url, selector: body.selector, authHeaders: finalHeaders, debug: true });
     return c.json({ ...result, success: !result.error, url: body.url, selectorType: body.selector.selectorType });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "调试出错" }, 500);
@@ -202,19 +210,31 @@ function findOrNull(id: string): WebsiteRssConfig | null {
 }
 
 function deserialize(row: WebsiteRssConfig): WebsiteRssConfig {
+  let headers: Record<string, string> | undefined = undefined;
+  if (row.headers) {
+    try {
+      headers = typeof row.headers === "string" ? JSON.parse(row.headers) : row.headers;
+    } catch {}
+  }
   return {
     ...row,
     selector: typeof row.selector === "string" ? JSON.parse(row.selector) : row.selector,
+    headers,
   };
 }
 
 async function resolveAuthHeaders(config: WebsiteRssConfig): Promise<Record<string, string>> {
-  if (!config.authCredentialId) return {};
-  const db = getDb();
-  const cred = db.prepare("SELECT authType, credential FROM auth_credentials WHERE id = ?").get(config.authCredentialId) as { authType: string; credential: string } | undefined;
-  if (!cred) return {};
-  const credential = typeof cred.credential === "string" ? JSON.parse(cred.credential) : cred.credential;
-  return buildAuthHeaders(credential, cred.authType);
+  let authHeaders: Record<string, string> = {};
+  if (config.authCredentialId) {
+    const db = getDb();
+    const cred = db.prepare("SELECT authType, credential FROM auth_credentials WHERE id = ?").get(config.authCredentialId) as { authType: string; credential: string } | undefined;
+    if (cred) {
+      const credential = typeof cred.credential === "string" ? JSON.parse(cred.credential) : cred.credential;
+      authHeaders = buildAuthHeaders(credential, cred.authType);
+    }
+  }
+  const customHeaders = config.headers || {};
+  return { ...authHeaders, ...customHeaders };
 }
 
 interface FetchStatusUpdate {

@@ -209,7 +209,7 @@ export class KitesurfFetcher {
   /**
    * 使用 Kitesurf 服务抓取目标网页 HTML 内容（默认 30 秒总体抓取超时）
    */
-  async fetch(targetUrl: string, timeoutMs = 30000): Promise<string> {
+  async fetch(targetUrl: string, timeoutMs = 30000, headers?: Record<string, string>): Promise<string> {
     let timer: NodeJS.Timeout | null = null;
     let closeSocketFn: (() => void) | null = null;
 
@@ -235,13 +235,27 @@ export class KitesurfFetcher {
         const attachRes = await sendCmd("Target.attachToTarget", { targetId, flatten: true });
         const sessionId = attachRes.sessionId;
 
-        // 2. 启用 Page 视图并设置 User-Agent
+        // 2. 启用 Page 视图并设置 User-Agent 与请求头
         await sendCmd("Page.enable", {}, sessionId);
+        let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+        if (headers) {
+          for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() === "user-agent" && v) {
+              userAgent = v;
+              break;
+            }
+          }
+        }
         try {
-          await sendCmd("Network.setUserAgentOverride", {
-            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-          }, sessionId);
+          await sendCmd("Network.setUserAgentOverride", { userAgent }, sessionId);
         } catch {}
+
+        if (headers && Object.keys(headers).length > 0) {
+          try {
+            await sendCmd("Network.enable", {}, sessionId);
+            await sendCmd("Network.setExtraHTTPHeaders", { headers }, sessionId);
+          } catch {}
+        }
 
         // 3. 导航至目标 URL
         await sendCmd("Page.navigate", { url: targetUrl }, sessionId);
