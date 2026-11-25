@@ -7,7 +7,22 @@ import { fetchSiteMeta } from "./site-meta";
 import { scrapeWebsite, fetchHtml, buildAuthHeaders } from "./html-scraper";
 import { npmManager } from "./npm-manager";
 import { nanoid } from "../utils/nanoid";
-import type { WebsiteRssConfig, WebsiteRssSelector } from "../types/feed";
+import { clearRouteCache, resolveRouteAuth, deserializeRoute } from "../routes/dynamic-routes";
+import {
+  listScriptFiles,
+  readScriptFile,
+  writeScriptFile,
+  createScriptDirectory,
+  deleteScriptDirectory,
+} from "./script-file";
+import { runScript } from "./script-runner";
+import type {
+  WebsiteRssConfig,
+  WebsiteRssSelector,
+  DynamicRoute,
+  RouteParam,
+  RouteScript,
+} from "../types/feed";
 
 /**
  * 为已认证的用户创建独立的 MCP Server 实例
@@ -506,6 +521,519 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
             },
           ],
         };
+      }
+    }
+  );
+
+  // ─── 动态路由管控辅助函数与守卫 ───────────────────────────────────────────────
+  const jsonTextResult = (payload: unknown) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+  });
+
+  const checkDynamicRouteMcpAccess = ():
+    | { allowed: true }
+    | { allowed: false; response: { content: Array<{ type: "text"; text: string }> } } => {
+    if (!isAdmin) {
+      return {
+        allowed: false,
+        response: jsonTextResult({
+          success: false,
+          error: "【权限不足】通过 MCP 管控动态路由仅限管理员账号使用。",
+        }),
+      };
+    }
+
+    const db = getDb();
+    const setting = db
+      .prepare("SELECT value FROM system_settings WHERE key = 'mcp_enable_dynamic_routes'")
+      .get() as { value: string } | undefined;
+    const isEnabled = setting ? setting.value === "1" : false;
+
+    if (!isEnabled) {
+      return {
+        allowed: false,
+        response: jsonTextResult({
+          success: false,
+          error:
+            "【操作已拦截】系统当前未允许通过 MCP 管控动态路由。如需允许，请管理员在 FeedHub Web 控制台的 MCP 设置中开启「允许通过 MCP 管控动态路由」开关。",
+        }),
+      };
+    }
+
+    return { allowed: true };
+  };
+
+  const sanitizeRouteScript = (script: RouteScript): RouteScript => {
+    if (!script.githubConfig?.token) return script;
+    return {
+      ...script,
+      githubConfig: {
+        ...script.githubConfig,
+        token: "[REDACTED]",
+      },
+    };
+  };
+
+  const routeParamSchema = z.object({
+    name: z.string().describe("参数名称"),
+    type: z.enum(["string", "number", "boolean"]).default("string").describe("参数类型"),
+    required: z.boolean().default(false).describe("是否必填"),
+    defaultValue: z.string().optional().describe("默认值"),
+    description: z.string().optional().describe("参数说明"),
+  });
+
+  // ─── 11. 列出动态路由 ───────────────────────────────────────────────────────
+  server.tool(
+    "feedhub_list_dynamic_routes",
+    "列出当前系统中的动态路由配置列表（仅管理员可用，且受系统设置开关控制）。",
+    {
+      keyword: z.string().optional().describe("按名称、路径或描述搜索关键词"),
+      limit: z.number().optional().describe("返回条数限制，默认 30"),
+    },
+    async ({ keyword, limit = 30 }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      let sql = "SELECT * FROM dynamic_routes WHERE 1=1";
+      const params: unknown[] = [];
+
+      if (keyword && keyword.trim()) {
+        sql += " AND (name LIKE ? OR path LIKE ? OR description LIKE ?)";
+        const pattern = `%${keyword.trim()}%`;
+        params.push(pattern, pattern, pattern);
+      }
+
+      sql += " ORDER BY createdAt DESC LIMIT ?";
+      params.push(limit);
+
+      const rows = db.prepare(sql).all(...params) as DynamicRoute[];
+      const routes = rows.map((row) => {
+        const route = deserializeRoute(row);
+        return {
+          id: route.id,
+          name: route.name,
+          path: route.path,
+          method: route.method,
+          description: route.description,
+          refreshInterval: route.refreshInterval,
+          authCredentialId: route.authCredentialId,
+          scriptFolder: route.script?.folder ?? "",
+          lastRunAt: route.lastRunAt,
+          lastRunStatus: route.lastRunStatus,
+          lastRunError: route.lastRunError,
+          createdAt: route.createdAt,
+          updatedAt: route.updatedAt,
+          subUrl: `/api/dynamic/sub${route.path}`,
+          jsonFeedUrl: `/api/dynamic/sub${route.path}?type=json`,
+        };
+      });
+
+      return jsonTextResult({
+        success: true,
+        count: routes.length,
+        routes,
+      });
+    }
+  );
+
+  // ─── 12. 获取单个动态路由详情与文件清单 ───────────────────────────────────────
+  server.tool(
+    "feedhub_get_dynamic_route",
+    "获取指定动态路由的完整配置、运行状态及脚本目录文件清单（敏感 Token 已脱敏）。",
+    {
+      id: z.number().describe("动态路由 ID"),
+    },
+    async ({ id }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      const row = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute | undefined;
+      if (!row) {
+        return jsonTextResult({ success: false, error: "动态路由不存在" });
+      }
+
+      const route = deserializeRoute(row);
+      const files = route.script?.folder ? listScriptFiles(route.script.folder) : [];
+
+      return jsonTextResult({
+        success: true,
+        route: {
+          ...route,
+          script: sanitizeRouteScript(route.script),
+        },
+        files,
+        subUrl: `/api/dynamic/sub${route.path}`,
+        jsonFeedUrl: `/api/dynamic/sub${route.path}?type=json`,
+      });
+    }
+  );
+
+  // ─── 13. 读取动态路由脚本文件内容 ─────────────────────────────────────────────
+  server.tool(
+    "feedhub_read_dynamic_route_file",
+    "读取动态路由脚本目录下的指定文件内容，默认读取入口文件 main.js。",
+    {
+      id: z.number().describe("动态路由 ID"),
+      filePath: z.string().optional().describe("相对于脚本目录的文件路径，默认为 main.js"),
+    },
+    async ({ id, filePath = "main.js" }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      const row = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute | undefined;
+      if (!row) {
+        return jsonTextResult({ success: false, error: "动态路由不存在" });
+      }
+
+      const route = deserializeRoute(row);
+      if (!route.script?.folder) {
+        return jsonTextResult({ success: false, error: "脚本目录尚未初始化" });
+      }
+
+      try {
+        const content = readScriptFile(route.script.folder, filePath);
+        return jsonTextResult({
+          success: true,
+          id,
+          folder: route.script.folder,
+          filePath,
+          content,
+        });
+      } catch (err) {
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "读取脚本文件失败",
+        });
+      }
+    }
+  );
+
+  // ─── 14. 创建动态路由（自动初始化脚本目录） ─────────────────────────────────────
+  server.tool(
+    "feedhub_create_dynamic_route",
+    "在 FeedHub 中创建新的动态路由并自动初始化脚本目录，可选传入初始 main.js 代码。",
+    {
+      name: z.string().describe("路由名称，如 'GitHub Releases'"),
+      path: z.string().describe("路由路径，必须以 / 开头，支持 :param 占位符，如 '/github/releases/:owner/:repo'"),
+      method: z.enum(["GET", "POST"]).optional().describe("请求方法，默认 GET"),
+      description: z.string().optional().describe("路由描述"),
+      refreshInterval: z.number().optional().describe("缓存刷新间隔（分钟），默认 60"),
+      timeout: z.number().optional().describe("脚本执行超时时间（毫秒），默认 30000"),
+      authCredentialId: z.number().optional().describe("关联的授权凭据 ID"),
+      params: z.array(routeParamSchema).optional().describe("查询参数声明列表"),
+      code: z.string().optional().describe("可选的初始 main.js 脚本代码"),
+    },
+    async ({
+      name,
+      path: routePath,
+      method = "GET",
+      description,
+      refreshInterval = 60,
+      timeout = 30000,
+      authCredentialId,
+      params = [],
+      code,
+    }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const trimmedName = name.trim();
+      const trimmedPath = routePath.trim();
+      if (!trimmedName) {
+        return jsonTextResult({ success: false, error: "路由名称不能为空" });
+      }
+      if (!trimmedPath || !trimmedPath.startsWith("/")) {
+        return jsonTextResult({ success: false, error: "路由路径必须以 / 开头" });
+      }
+
+      const db = getDb();
+      const existing = db.prepare("SELECT id FROM dynamic_routes WHERE path = ?").get(trimmedPath);
+      if (existing) {
+        return jsonTextResult({ success: false, error: "路由路径已存在" });
+      }
+
+      let folder = "";
+      try {
+        folder = createScriptDirectory(trimmedName);
+        if (code !== undefined) {
+          writeScriptFile(folder, "main.js", code);
+        }
+
+        const scriptConfig: RouteScript = {
+          sourceType: "inline",
+          source: "local",
+          folder,
+          timeout,
+        };
+
+        const result = db
+          .prepare(`
+            INSERT INTO dynamic_routes (name, path, method, params, script, description, refreshInterval, authCredentialId)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            trimmedName,
+            trimmedPath,
+            method,
+            JSON.stringify(params as RouteParam[]),
+            JSON.stringify(scriptConfig),
+            description ?? null,
+            refreshInterval,
+            authCredentialId ?? null
+          );
+
+        const created = db
+          .prepare("SELECT * FROM dynamic_routes WHERE id = ?")
+          .get(result.lastInsertRowid) as DynamicRoute;
+        const route = deserializeRoute(created);
+
+        return jsonTextResult({
+          success: true,
+          message: "动态路由创建成功并已初始化脚本目录",
+          route: {
+            ...route,
+            script: sanitizeRouteScript(route.script),
+          },
+          subUrl: `/api/dynamic/sub${route.path}`,
+          jsonFeedUrl: `/api/dynamic/sub${route.path}?type=json`,
+        });
+      } catch (err) {
+        if (folder) {
+          deleteScriptDirectory(folder);
+        }
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "创建动态路由失败",
+        });
+      }
+    }
+  );
+
+  // ─── 15. 更新动态路由配置 ────────────────────────────────────────────────────
+  server.tool(
+    "feedhub_update_dynamic_route",
+    "更新已有动态路由的基础配置与元信息（如名称、路径、缓存时间、超时、凭据或参数定义）。",
+    {
+      id: z.number().describe("动态路由 ID"),
+      name: z.string().optional().describe("新的路由名称"),
+      path: z.string().optional().describe("新的路由路径，必须以 / 开头"),
+      method: z.enum(["GET", "POST"]).optional().describe("新的请求方法"),
+      description: z.string().optional().describe("新的描述"),
+      refreshInterval: z.number().optional().describe("新的缓存刷新间隔（分钟）"),
+      timeout: z.number().optional().describe("新的脚本超时时间（毫秒）"),
+      authCredentialId: z.number().nullable().optional().describe("关联凭据 ID，传 null 表示解除关联"),
+      params: z.array(routeParamSchema).optional().describe("新的查询参数声明列表"),
+    },
+    async ({ id, name, path: routePath, method, description, refreshInterval, timeout, authCredentialId, params }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      const existingRow = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute | undefined;
+      if (!existingRow) {
+        return jsonTextResult({ success: false, error: "动态路由不存在" });
+      }
+
+      const existing = deserializeRoute(existingRow);
+
+      let nextPath: string | undefined;
+      if (routePath !== undefined) {
+        nextPath = routePath.trim();
+        if (!nextPath.startsWith("/")) {
+          return jsonTextResult({ success: false, error: "路由路径必须以 / 开头" });
+        }
+        if (nextPath !== existing.path) {
+          const conflict = db
+            .prepare("SELECT id FROM dynamic_routes WHERE path = ? AND id != ?")
+            .get(nextPath, id);
+          if (conflict) {
+            return jsonTextResult({ success: false, error: "路由路径已存在" });
+          }
+        }
+      }
+
+      const updates: string[] = [];
+      const sqlParams: unknown[] = [];
+
+      if (name !== undefined) {
+        const trimmedName = name.trim();
+        if (!trimmedName) {
+          return jsonTextResult({ success: false, error: "路由名称不能为空" });
+        }
+        updates.push("name = ?");
+        sqlParams.push(trimmedName);
+      }
+      if (nextPath !== undefined) {
+        updates.push("path = ?");
+        sqlParams.push(nextPath);
+      }
+      if (method !== undefined) {
+        updates.push("method = ?");
+        sqlParams.push(method);
+      }
+      if (description !== undefined) {
+        updates.push("description = ?");
+        sqlParams.push(description);
+      }
+      if (refreshInterval !== undefined) {
+        updates.push("refreshInterval = ?");
+        sqlParams.push(refreshInterval);
+      }
+      if (authCredentialId !== undefined) {
+        updates.push("authCredentialId = ?");
+        sqlParams.push(authCredentialId);
+      }
+      if (params !== undefined) {
+        updates.push("params = ?");
+        sqlParams.push(JSON.stringify(params as RouteParam[]));
+      }
+      if (timeout !== undefined) {
+        const nextScript: RouteScript = {
+          ...existing.script,
+          timeout,
+        };
+        updates.push("script = ?");
+        sqlParams.push(JSON.stringify(nextScript));
+      }
+
+      if (updates.length === 0) {
+        return jsonTextResult({ success: false, message: "未提供任何更新内容" });
+      }
+
+      updates.push("updatedAt = datetime('now')");
+      sqlParams.push(id);
+
+      db.prepare(`UPDATE dynamic_routes SET ${updates.join(", ")} WHERE id = ?`).run(...sqlParams);
+      await clearRouteCache(id);
+
+      const updatedRow = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute;
+      const updated = deserializeRoute(updatedRow);
+
+      return jsonTextResult({
+        success: true,
+        message: "动态路由更新成功",
+        route: {
+          ...updated,
+          script: sanitizeRouteScript(updated.script),
+        },
+      });
+    }
+  );
+
+  // ─── 16. 写入或更新动态路由脚本文件 ───────────────────────────────────────────
+  server.tool(
+    "feedhub_write_dynamic_route_file",
+    "写入或更新动态路由脚本目录中的文件（默认 main.js），写入后自动清除对应路由缓存。",
+    {
+      id: z.number().describe("动态路由 ID"),
+      content: z.string().describe("要写入的完整文件内容"),
+      filePath: z.string().optional().describe("相对于脚本目录的文件路径，默认为 main.js"),
+    },
+    async ({ id, content, filePath = "main.js" }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      const row = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute | undefined;
+      if (!row) {
+        return jsonTextResult({ success: false, error: "动态路由不存在" });
+      }
+
+      const route = deserializeRoute(row);
+      let folder = route.script?.folder || "";
+      if (!folder) {
+        folder = createScriptDirectory(route.name);
+        const nextScript: RouteScript = {
+          ...(route.script || { sourceType: "inline", timeout: 30000 }),
+          folder,
+        };
+        db.prepare("UPDATE dynamic_routes SET script = ?, updatedAt = datetime('now') WHERE id = ?")
+          .run(JSON.stringify(nextScript), id);
+      }
+
+      try {
+        writeScriptFile(folder, filePath, content);
+        await clearRouteCache(id);
+        return jsonTextResult({
+          success: true,
+          id,
+          folder,
+          filePath,
+          message: `文件 ${filePath} 写入成功并已清除路由缓存`,
+        });
+      } catch (err) {
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "写入脚本文件失败",
+        });
+      }
+    }
+  );
+
+  // ─── 17. 在服务端调试运行动态路由脚本 ─────────────────────────────────────────
+  server.tool(
+    "feedhub_debug_dynamic_route",
+    "在服务端真实调试执行指定动态路由脚本，返回抓取条目预览、执行耗时与脱敏后的运行日志。",
+    {
+      id: z.number().describe("动态路由 ID"),
+      params: z.record(z.string(), z.string()).optional().describe("传入脚本 params 的查询参数键值对"),
+      routeParams: z.record(z.string(), z.string()).optional().describe("传入脚本 routeParams 的路径参数键值对"),
+    },
+    async ({ id, params, routeParams }) => {
+      const access = checkDynamicRouteMcpAccess();
+      if (!access.allowed) return access.response;
+
+      const db = getDb();
+      const row = db.prepare("SELECT * FROM dynamic_routes WHERE id = ?").get(id) as DynamicRoute | undefined;
+      if (!row) {
+        return jsonTextResult({ success: false, error: "动态路由不存在" });
+      }
+
+      const route = deserializeRoute(row);
+      if (!route.script?.folder) {
+        return jsonTextResult({ success: false, error: "脚本未初始化" });
+      }
+
+      try {
+        const { authInfo, authHeaders } = await resolveRouteAuth(route.authCredentialId);
+        if (!authInfo.token && process.env.GITHUB_TOKEN) {
+          authInfo.token = process.env.GITHUB_TOKEN;
+        }
+
+        const result = await runScript({
+          scriptFolder: route.script.folder,
+          context: {
+            params: params ?? {},
+            routeParams: routeParams ?? {},
+            authInfo,
+            authHeaders,
+          },
+          timeoutMs: route.script.timeout ?? 30000,
+        });
+
+        return jsonTextResult({
+          success: result.success,
+          error: result.error,
+          executionTimeMs: result.executionTime,
+          feedMeta: result.data
+            ? {
+                title: result.data.title,
+                description: result.data.description,
+                link: result.data.link,
+              }
+            : undefined,
+          itemsCount: result.data?.items.length ?? 0,
+          previewTopItems: result.data?.items.slice(0, 5) ?? [],
+          logs: (result.logs ?? []).slice(0, 50),
+        });
+      } catch (err) {
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "调试动态路由失败",
+        });
       }
     }
   );

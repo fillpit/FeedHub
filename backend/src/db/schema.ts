@@ -152,6 +152,7 @@ function initSchema(db: Database.Database) {
 
   try {
     db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('mcp_enable_npm_install', '0')").run();
+    db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('mcp_enable_dynamic_routes', '0')").run();
   } catch {
     // 忽略错误
   }

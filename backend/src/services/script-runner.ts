@@ -168,6 +168,40 @@ async function logResponseSnippet(res: Response, logs: Array<{ level: string; me
 }
 
 
+const SENSITIVE_HEADER_KEYS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
+
+function isSensitiveHeaderKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return (
+    SENSITIVE_HEADER_KEYS.has(lower) ||
+    lower.includes("token") ||
+    lower.includes("secret") ||
+    lower.includes("cookie")
+  );
+}
+
+function sanitizeHeadersForLog(headers: HeadersInit | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const entries =
+    headers instanceof Headers
+      ? Array.from(headers.entries())
+      : Array.isArray(headers)
+        ? headers
+        : Object.entries(headers);
+  const sanitized: Record<string, string> = {};
+  for (const [key, val] of entries) {
+    sanitized[key] = isSensitiveHeaderKey(key) ? "[REDACTED]" : String(val);
+  }
+  return sanitized;
+}
+
 const SCRIPTS_BASE_DIR = process.env.SCRIPTS_DIR
   || path.join(process.env.ELECTRON_USER_DATA || process.cwd(), "data", "scripts");
 
@@ -292,7 +326,7 @@ async function executeInVm(
     if (finalInit.body || finalInit.headers) {
       logs.push({
         level: "info",
-        message: `[流程日志] 请求配置: ${util.inspect({ headers: finalInit.headers, body: finalInit.body }, { compact: true })}`,
+        message: `[流程日志] 请求配置: ${util.inspect({ headers: sanitizeHeadersForLog(finalInit.headers), body: finalInit.body }, { compact: true })}`,
       });
     }
     const res = await globalThis.fetch(url, finalInit);

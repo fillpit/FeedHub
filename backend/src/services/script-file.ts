@@ -130,9 +130,11 @@ export async function installDependencies(folder: string): Promise<void> {
 
 /** 防路径遍历：解析后必须在 scriptDir 内 */
 function resolveScriptPath(folder: string, filePath: string): string {
-  const scriptDir = path.join(SCRIPTS_BASE_DIR, folder);
+  const scriptDir = path.resolve(SCRIPTS_BASE_DIR, folder);
   const resolved = path.resolve(scriptDir, filePath);
-  if (!resolved.startsWith(scriptDir)) throw new Error("非法路径");
+  if (resolved !== scriptDir && !resolved.startsWith(scriptDir + path.sep)) {
+    throw new Error("非法路径");
+  }
   return resolved;
 }
 

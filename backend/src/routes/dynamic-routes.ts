@@ -372,7 +372,7 @@ function getRouteOrFail(id: string): (DynamicRoute & { script: { folder: string;
   return deserializeRoute(row) as DynamicRoute & { script: { folder: string; timeout: number } };
 }
 
-function deserializeRoute(row: DynamicRoute): DynamicRoute {
+export function deserializeRoute(row: DynamicRoute): DynamicRoute {
   return {
     ...row,
     params: typeof row.params === "string" ? JSON.parse(row.params) : row.params,
@@ -419,7 +419,7 @@ function updateRouteStatus(params: UpdateRouteStatusParams): void {
     .run(statusUpdate, params.error, params.routeId);
 }
 
-async function clearRouteCache(routeId: number | string): Promise<void> {
+export async function clearRouteCache(routeId: number | string): Promise<void> {
   try {
     const cache = await getCacheService();
     await cache.deletePattern(`dynamic:${routeId}:*`);
@@ -539,7 +539,7 @@ interface ResolvedAuth {
   authHeaders: Record<string, string>;
 }
 
-async function resolveRouteAuth(authCredentialId?: number): Promise<ResolvedAuth> {
+export async function resolveRouteAuth(authCredentialId?: number): Promise<ResolvedAuth> {
   const result: ResolvedAuth = { authInfo: {}, authHeaders: {} };
   if (!authCredentialId) return result;
 

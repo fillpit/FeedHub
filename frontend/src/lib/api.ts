@@ -647,9 +647,13 @@ export const api = {
   createApiToken: (data: { name: string; expiresDays?: number }) =>
     request<{ success: boolean; token: string; record: ApiTokenItem }>("/tokens", { method: "POST", body: JSON.stringify(data) }),
   deleteApiToken: (id: string) => request<{ success: boolean }>(`/tokens/${id}`, { method: "DELETE" }),
-  getMcpSettings: () => request<{ mcp_enable_npm_install: boolean }>("/tokens/mcp-settings"),
-  updateMcpSettings: (data: { mcp_enable_npm_install: boolean }) =>
-    request<{ success: boolean; mcp_enable_npm_install: boolean }>("/tokens/mcp-settings", { method: "PUT", body: JSON.stringify(data) }),
+  getMcpSettings: () =>
+    request<{ mcp_enable_npm_install: boolean; mcp_enable_dynamic_routes: boolean }>("/tokens/mcp-settings"),
+  updateMcpSettings: (data: { mcp_enable_npm_install?: boolean; mcp_enable_dynamic_routes?: boolean }) =>
+    request<{ success: boolean; mcp_enable_npm_install: boolean; mcp_enable_dynamic_routes: boolean }>(
+      "/tokens/mcp-settings",
+      { method: "PUT", body: JSON.stringify(data) }
+    ),
 };
 
 export interface ApiTokenItem {

@@ -68,13 +68,21 @@ router.delete("/:id", (c) => {
   return c.json({ success: true });
 });
 
-// 获取 MCP 全局系统配置 (如是否允许 npm 安装)
+function readMcpSettings(db: ReturnType<typeof getDb>) {
+  const rows = db
+    .prepare("SELECT key, value FROM system_settings WHERE key IN ('mcp_enable_npm_install', 'mcp_enable_dynamic_routes')")
+    .all() as Array<{ key: string; value: string }>;
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    mcp_enable_npm_install: map.get("mcp_enable_npm_install") === "1",
+    mcp_enable_dynamic_routes: map.get("mcp_enable_dynamic_routes") === "1",
+  };
+}
+
+// 获取 MCP 全局系统配置 (如是否允许 npm 安装、是否允许动态路由管控)
 router.get("/mcp-settings", (c) => {
   const db = getDb();
-  const row = db.prepare("SELECT value FROM system_settings WHERE key = 'mcp_enable_npm_install'").get() as { value: string } | undefined;
-  return c.json({
-    mcp_enable_npm_install: row ? row.value === "1" : false,
-  });
+  return c.json(readMcpSettings(db));
 });
 
 // 更新 MCP 全局系统配置 (仅管理员)
@@ -84,19 +92,29 @@ router.put("/mcp-settings", async (c) => {
     return c.json({ error: "仅管理员可修改 MCP 全局配置" }, 403);
   }
 
-  const body = await c.req.json<{ mcp_enable_npm_install?: boolean }>();
+  const body = await c.req.json<{
+    mcp_enable_npm_install?: boolean;
+    mcp_enable_dynamic_routes?: boolean;
+  }>();
   const db = getDb();
-  const value = body.mcp_enable_npm_install ? "1" : "0";
-
-  db.prepare(`
+  const upsert = db.prepare(`
     INSERT INTO system_settings (key, value, updatedAt)
-    VALUES ('mcp_enable_npm_install', ?, datetime('now'))
+    VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
-  `).run(value);
+  `);
+
+  db.transaction(() => {
+    if (body.mcp_enable_npm_install !== undefined) {
+      upsert.run("mcp_enable_npm_install", body.mcp_enable_npm_install ? "1" : "0");
+    }
+    if (body.mcp_enable_dynamic_routes !== undefined) {
+      upsert.run("mcp_enable_dynamic_routes", body.mcp_enable_dynamic_routes ? "1" : "0");
+    }
+  })();
 
   return c.json({
     success: true,
-    mcp_enable_npm_install: body.mcp_enable_npm_install ?? false,
+    ...readMcpSettings(db),
   });
 });
 

@@ -31,6 +31,8 @@ export default function McpSettingsPanel() {
   const [loading, setLoading] = useState(true);
   const [enableNpm, setEnableNpm] = useState(false);
   const [updatingNpm, setUpdatingNpm] = useState(false);
+  const [enableDynamicRoutes, setEnableDynamicRoutes] = useState(false);
+  const [updatingDynamicRoutes, setUpdatingDynamicRoutes] = useState(false);
 
   // 创建 Token 弹窗
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -63,6 +65,7 @@ export default function McpSettingsPanel() {
     try {
       const res = await api.getMcpSettings();
       setEnableNpm(res.mcp_enable_npm_install);
+      setEnableDynamicRoutes(res.mcp_enable_dynamic_routes);
     } catch (err) {
       console.error("加载 MCP 设置失败", err);
     }
@@ -119,12 +122,26 @@ export default function McpSettingsPanel() {
     const nextVal = !enableNpm;
     setUpdatingNpm(true);
     try {
-      await api.updateMcpSettings({ mcp_enable_npm_install: nextVal });
-      setEnableNpm(nextVal);
+      const res = await api.updateMcpSettings({ mcp_enable_npm_install: nextVal });
+      setEnableNpm(res.mcp_enable_npm_install);
     } catch (err) {
       alert(err instanceof Error ? err.message : "更新设置失败");
     } finally {
       setUpdatingNpm(false);
+    }
+  };
+
+  const handleToggleDynamicRoutes = async () => {
+    if (!isAdmin) return;
+    const nextVal = !enableDynamicRoutes;
+    setUpdatingDynamicRoutes(true);
+    try {
+      const res = await api.updateMcpSettings({ mcp_enable_dynamic_routes: nextVal });
+      setEnableDynamicRoutes(res.mcp_enable_dynamic_routes);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "更新设置失败");
+    } finally {
+      setUpdatingDynamicRoutes(false);
     }
   };
 
@@ -175,7 +192,7 @@ export default function McpSettingsPanel() {
               </span>
             </h2>
             <p className="text-xs text-tx-secondary mt-0.5">
-              连接 Cursor、Claude Desktop 或其他外部 AI 助手，让 AI 一句话自主分析网页、调试 CSS 选择器并自动创建 FeedHub RSS 订阅。
+              连接 Cursor、Claude Desktop 或其他外部 AI 助手，让 AI 一句话自主分析网页、调试选择器或动态路由脚本并自动创建 FeedHub RSS 订阅。
             </p>
           </div>
         </div>
@@ -341,6 +358,9 @@ export default function McpSettingsPanel() {
             <div className="p-2 bg-app-bg border border-app-border rounded text-tx-secondary">
               💬 "查询我现有的订阅源列表，并检查是否有抓取失败的"
             </div>
+            <div className="p-2 bg-app-bg border border-app-border rounded text-tx-secondary">
+              💬 "创建一个动态路由 /github/releases/:owner/:repo，编写抓取 Release 列表的脚本并调试运行"
+            </div>
           </div>
         </div>
       </div>
@@ -393,6 +413,47 @@ export default function McpSettingsPanel() {
               className={cn(
                 "inline-block h-4 w-4 transform rounded-full bg-white transition-transform",
                 enableNpm ? "translate-x-6" : "translate-x-1"
+              )}
+            />
+          </button>
+        </div>
+
+        <div className="p-4 bg-app-card border border-app-border rounded-xl flex items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium text-tx-primary">允许通过 MCP 管控动态路由</span>
+              <span
+                className={cn(
+                  "px-2 py-0.5 text-[10px] font-semibold rounded-full border",
+                  enableDynamicRoutes
+                    ? "bg-emerald-500/10 text-emerald-500 border-emerald-500/20"
+                    : "bg-tx-tertiary/10 text-tx-tertiary border-tx-tertiary/20"
+                )}
+              >
+                {enableDynamicRoutes ? "已开启" : "已拦截/关闭"}
+              </span>
+            </div>
+            <p className="text-xs text-tx-secondary leading-relaxed">
+              开启后，仅管理员账号可通过 MCP 查看、创建、更新动态路由、读写脚本文件并调试运行（不包含删除路由与局部安装依赖）。默认保持关闭以确保宿主系统安全。
+            </p>
+            {!isAdmin && (
+              <p className="text-[11px] text-amber-500">仅管理员有权切换此系统配置。</p>
+            )}
+          </div>
+
+          <button
+            disabled={!isAdmin || updatingDynamicRoutes}
+            onClick={handleToggleDynamicRoutes}
+            className={cn(
+              "relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0",
+              enableDynamicRoutes ? "bg-accent-primary" : "bg-app-border",
+              (!isAdmin || updatingDynamicRoutes) && "opacity-50 cursor-not-allowed"
+            )}
+          >
+            <span
+              className={cn(
+                "inline-block h-4 w-4 transform rounded-full bg-white transition-transform",
+                enableDynamicRoutes ? "translate-x-6" : "translate-x-1"
               )}
             />
           </button>
