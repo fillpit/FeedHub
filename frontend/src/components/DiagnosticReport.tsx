@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Terminal, AlertTriangle, Info, Check, X, ChevronUp, ChevronDown, Cpu, Code, FileText, BarChart2 } from "lucide-react";
 import { ScrapeDebugInfo, ScrapeItemDebug, ScrapeFieldDebug } from "@/types/feed";
-import { cn } from "@/lib/utils";
+import { cn, copyToClipboard } from "@/lib/utils";
 
 interface Props {
   debugData: ScrapeDebugInfo;
@@ -270,10 +270,12 @@ function HtmlSourcePreview({ html }: { html: string }) {
   const [isOpen, setIsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(html);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopy = async () => {
+    const success = await copyToClipboard(html);
+    if (success) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
   };
 
   return (

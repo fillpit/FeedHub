@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Copy, Check, ChevronsDown } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, copyToClipboard } from "@/lib/utils";
 
 interface CopyButtonProps {
   readonly text: string;
@@ -13,11 +13,13 @@ interface CopyButtonProps {
 export const CopyButton: React.FC<CopyButtonProps> = ({ text, tooltip = "复制" }) => {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = (e: React.MouseEvent) => {
+  const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const success = await copyToClipboard(text);
+    if (success) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
   };
 
   return (

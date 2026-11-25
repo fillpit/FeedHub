@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Key,
@@ -20,7 +20,7 @@ import {
 import { api, ApiTokenItem } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { cn } from "@/lib/utils";
+import { cn, copyToClipboard } from "@/lib/utils";
 import { useApp } from "@/store/AppContext";
 
 export default function McpSettingsPanel() {
@@ -43,6 +43,7 @@ export default function McpSettingsPanel() {
   // 展示新生成 Token 弹窗
   const [newlyCreatedToken, setNewlyCreatedToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
 
   // 删除确认
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -76,10 +77,20 @@ export default function McpSettingsPanel() {
     fetchMcpSettings();
   }, []);
 
-  const handleCopy = (text: string, key: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
+  const handleCopy = async (text: string, key: string) => {
+    const success = await copyToClipboard(text);
+    if (success) {
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } else {
+      if (key === "new-token" && tokenInputRef.current) {
+        tokenInputRef.current.focus();
+        tokenInputRef.current.select();
+      }
+      alert("自动复制失败，请手动按 Ctrl+C / Cmd+C 复制");
+    }
   };
 
   const handleCreateToken = async (e: React.FormEvent) => {
@@ -532,12 +543,15 @@ export default function McpSettingsPanel() {
               <label className="text-xs font-medium text-tx-secondary">生成的完整令牌</label>
               <div className="flex items-center gap-2">
                 <input
+                  ref={tokenInputRef}
                   type="text"
                   readOnly
                   value={newlyCreatedToken}
+                  onClick={(e) => e.currentTarget.select()}
                   className="w-full px-3 py-2 text-xs font-mono bg-app-bg border border-app-border rounded-lg text-tx-primary select-all"
                 />
                 <Button
+                  type="button"
                   size="sm"
                   onClick={() => handleCopy(newlyCreatedToken, "new-token")}
                   className="shrink-0 flex items-center gap-1.5 bg-accent-primary text-white"
