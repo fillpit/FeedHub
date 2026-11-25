@@ -33,6 +33,7 @@ const memoryCacheService: CacheService = {
     return entry.value;
   },
   async set(key, value, ttlSeconds) {
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
     memoryStore.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
   },
   async deletePattern(pattern) {
@@ -44,6 +45,65 @@ const memoryCacheService: CacheService = {
 };
 
 let resolvedService: CacheService | null = null;
+let redisClient: Redis | null = null;
+
+function waitForInitialConnection(client: Redis, timeoutMs = 500): Promise<void> {
+  if (client.status === "ready") return Promise.resolve();
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      client.off("ready", onDone);
+      client.off("error", onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(onDone, timeoutMs);
+    client.once("ready", onDone);
+    client.once("error", onDone);
+  });
+}
+
+function createRedisCacheService(client: Redis): CacheService {
+  return {
+    async get(key) {
+      if (client.status !== "ready") {
+        return memoryCacheService.get(key);
+      }
+      try {
+        return await client.get(key);
+      } catch (err) {
+        console.warn("[Cache] Redis get 失败，降级内存缓存:", err instanceof Error ? err.message : err);
+        return memoryCacheService.get(key);
+      }
+    },
+    async set(key, value, ttlSeconds) {
+      const safeTtl = Math.floor(ttlSeconds);
+      if (!Number.isFinite(safeTtl) || safeTtl <= 0) return;
+      if (client.status !== "ready") {
+        await memoryCacheService.set(key, value, safeTtl);
+        return;
+      }
+      try {
+        await client.set(key, value, "EX", safeTtl);
+      } catch (err) {
+        console.warn("[Cache] Redis set 失败，降级内存缓存:", err instanceof Error ? err.message : err);
+        await memoryCacheService.set(key, value, safeTtl);
+      }
+    },
+    async deletePattern(pattern) {
+      await memoryCacheService.deletePattern(pattern);
+      if (client.status !== "ready") return;
+      try {
+        const keys = await client.keys(pattern);
+        if (keys.length > 0) await client.del(keys);
+      } catch (err) {
+        console.warn("[Cache] Redis deletePattern 失败:", err instanceof Error ? err.message : err);
+      }
+    },
+  };
+}
 
 export async function getCacheService(): Promise<CacheService> {
   if (resolvedService) return resolvedService;
@@ -66,33 +126,27 @@ export async function getCacheService(): Promise<CacheService> {
   try {
     const client = new Redis(redisUrl, {
       maxRetriesPerRequest: 1,
-      retryStrategy: (times) => {
-        if (times > 3) return null; // stop retrying after 3 times
-        return Math.min(times * 100, 2000);
-      }
+      enableOfflineQueue: false,
+      connectTimeout: 5000,
+      retryStrategy: (times) => Math.min(times * 500, 30000),
+    });
+
+    client.on("ready", () => {
+      console.log(`[Cache] Redis 已就绪 (${redisUrl})`);
     });
 
     client.on("error", (err) => {
-      console.error("Redis Error:", err.message);
+      console.error("[Cache] Redis Error:", err.message);
     });
 
-    resolvedService = {
-      async get(key) {
-        return client.get(key);
-      },
-      async set(key, value, ttlSeconds) {
-        await client.set(key, value, "EX", ttlSeconds);
-      },
-      async deletePattern(pattern) {
-        const keys = await client.keys(pattern);
-        if (keys.length > 0) await client.del(keys);
-      },
-    };
+    redisClient = client;
+    await waitForInitialConnection(client, 500);
+    resolvedService = createRedisCacheService(client);
 
     console.log(`[Cache] 使用 Redis 缓存 (${redisUrl})`);
     return resolvedService;
   } catch (err) {
-    console.warn("[Cache] Redis 连接失败，降级为内存缓存", err);
+    console.warn("[Cache] Redis 初始化失败，降级为内存缓存", err);
     resolvedService = memoryCacheService;
     return resolvedService;
   }
@@ -107,18 +161,26 @@ export async function testRedisConnection(url: string): Promise<{ success: boole
   const client = new Redis(url, {
     maxRetriesPerRequest: 0, // don't retry for testing
     connectTimeout: 5000,
+    retryStrategy: () => null,
   });
+  client.on("error", () => undefined);
   
   try {
     await client.ping();
     await client.quit();
     return { success: true, message: "Redis 连接成功！" };
   } catch (err: unknown) {
-    try { await client.quit(); } catch {}
+    try { client.disconnect(); } catch {}
     return { success: false, message: `Redis 连接失败: ${err instanceof Error ? err.message : "连接失败"}` };
   }
 }
 
 export function clearCacheServiceInstance() {
+  if (redisClient) {
+    try {
+      redisClient.disconnect();
+    } catch {}
+    redisClient = null;
+  }
   resolvedService = null;
 }
