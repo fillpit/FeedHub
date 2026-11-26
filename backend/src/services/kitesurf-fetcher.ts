@@ -34,6 +34,11 @@ export class KitesurfFetcher {
    */
   private async connectWs(timeoutMs = 15000): Promise<{
     sendCmd: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<any>;
+    onEvent: (listener: (data: {
+      method?: string;
+      sessionId?: string;
+      params?: { type?: string; response?: { status?: number } };
+    }) => void) => () => void;
     close: () => void;
   }> {
     return new Promise((resolve, reject) => {
@@ -183,6 +188,20 @@ export class KitesurfFetcher {
           pendingRequests.clear();
         });
 
+        const onEvent = (
+          listener: (data: {
+            method?: string;
+            sessionId?: string;
+            params?: { type?: string; response?: { status?: number } };
+          }) => void
+        ) => {
+          eventListeners.push(listener);
+          return () => {
+            const idx = eventListeners.indexOf(listener);
+            if (idx >= 0) eventListeners.splice(idx, 1);
+          };
+        };
+
         const close = () => {
           if (socket && !socket.destroyed) {
             try {
@@ -191,7 +210,7 @@ export class KitesurfFetcher {
           }
         };
 
-        resolve({ sendCmd, close });
+        resolve({ sendCmd, onEvent, close });
       });
 
       req.on("error", (err) => {
@@ -223,9 +242,11 @@ export class KitesurfFetcher {
     });
 
     const fetchPromise = (async () => {
-      const { sendCmd, close } = await this.connectWs(15000);
+      const { sendCmd, onEvent, close } = await this.connectWs(15000);
       closeSocketFn = close;
       let targetId: string | null = null;
+      let mainDocStatus: number | null = null;
+      let offEvent: (() => void) | null = null;
 
       try {
         // 1. 创建并附加新标签页
@@ -235,8 +256,27 @@ export class KitesurfFetcher {
         const attachRes = await sendCmd("Target.attachToTarget", { targetId, flatten: true });
         const sessionId = attachRes.sessionId;
 
-        // 2. 启用 Page 视图并设置 User-Agent 与请求头
+        offEvent = onEvent((data: {
+          method?: string;
+          sessionId?: string;
+          params?: { type?: string; response?: { status?: number } };
+        }) => {
+          if (
+            data.method === "Network.responseReceived" &&
+            (!data.sessionId || data.sessionId === sessionId) &&
+            data.params?.type === "Document" &&
+            typeof data.params?.response?.status === "number"
+          ) {
+            mainDocStatus = data.params.response.status;
+          }
+        });
+
+        // 2. 启用 Page / Network 视图并设置 User-Agent 与请求头
         await sendCmd("Page.enable", {}, sessionId);
+        try {
+          await sendCmd("Network.enable", {}, sessionId);
+        } catch {}
+
         let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
         if (headers) {
           for (const [k, v] of Object.entries(headers)) {
@@ -252,7 +292,6 @@ export class KitesurfFetcher {
 
         if (headers && Object.keys(headers).length > 0) {
           try {
-            await sendCmd("Network.enable", {}, sessionId);
             await sendCmd("Network.setExtraHTTPHeaders", { headers }, sessionId);
           } catch {}
         }
@@ -279,8 +318,13 @@ export class KitesurfFetcher {
           await sendCmd("Target.closeTarget", { targetId }).catch(() => {});
         }
 
+        if (mainDocStatus !== null && mainDocStatus >= 400) {
+          throw new Error(`目标页面返回 HTTP ${mainDocStatus}`);
+        }
+
         return html;
       } finally {
+        offEvent?.();
         close();
       }
     })();

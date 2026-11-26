@@ -4,7 +4,7 @@ import * as cheerio from "cheerio";
 import { getDb } from "../db/schema";
 import { ApiUser } from "./api-token";
 import { fetchSiteMeta } from "./site-meta";
-import { scrapeWebsite, fetchHtml, buildAuthHeaders } from "./html-scraper";
+import { scrapeWebsite, fetchHtml, buildAuthHeaders, getAvailableFetchEngines, normalizeFetchEngine } from "./html-scraper";
 import { getCacheService } from "./cache";
 import { npmManager } from "./npm-manager";
 import { nanoid } from "../utils/nanoid";
@@ -108,6 +108,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   const hasWebsiteFeedAccess = (row: { userId?: string | null }): boolean =>
     isAdmin || !row.userId || row.userId === user.id;
 
+  const fetchEngineSchema = z.enum(["impit", "auto", "kitesurf", "cloak", "lightpanda", "cdp", "browserless"]);
+
   // ─── 1. 列出已有订阅源 ───────────────────────────────────────────────────
   server.tool(
     "feedhub_list_feeds",
@@ -118,7 +120,7 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
     },
     async ({ keyword, limit = 30 }) => {
       const db = getDb();
-      let sql = "SELECT id, key, title, url, renderMode, fetchInterval, lastFetchStatus, lastFetchTime, createdAt, userId FROM website_rss_configs WHERE 1=1";
+      let sql = "SELECT id, key, title, url, renderMode, fetchEngine, fallbackToDirect, fetchInterval, lastFetchStatus, lastFetchTime, createdAt, userId FROM website_rss_configs WHERE 1=1";
       const params: unknown[] = [];
 
       // 用户隔离：非管理员只能查属于自己的或公共订阅
@@ -142,31 +144,24 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
         title: string;
         url: string;
         renderMode: string;
+        fetchEngine: string | null;
+        fallbackToDirect: number | null;
         fetchInterval: number;
         lastFetchStatus: string | null;
         lastFetchTime: string | null;
         createdAt: string;
       }>;
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                currentUser: user.username,
-                count: rows.length,
-                feeds: rows.map((r) => ({
-                  ...r,
-                  subUrl: `/api/website/sub/${r.key}`,
-                })),
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return jsonTextResult({
+        currentUser: user.username,
+        count: rows.length,
+        feeds: rows.map((r) => ({
+          ...r,
+          fetchEngine: normalizeFetchEngine(r.fetchEngine, "auto"),
+          fallbackToDirect: r.fallbackToDirect === null || r.fallbackToDirect === undefined ? true : Number(r.fallbackToDirect) !== 0,
+          subUrl: `/api/website/sub/${r.key}`,
+        })),
+      });
     }
   );
 
@@ -176,13 +171,23 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
     "抓取目标网页的基础元数据（标题、图标、描述）以及页面的 HTML 结构与文本摘要，供推断 CSS 选择器。",
     {
       url: z.string().url().describe("目标网页的完整 URL 地址"),
+      fetchEngine: fetchEngineSchema.optional().describe("指定抓取工具，不传则优先使用内置直连 impit，失败后回退自动调度"),
     },
-    async ({ url }) => {
+    async ({ url, fetchEngine }) => {
       try {
-        const meta = await fetchSiteMeta(url);
+        const meta = await fetchSiteMeta(url, fetchEngine);
         let htmlSnippet = "";
         try {
-          const rawHtml = await fetchHtml(url);
+          let rawHtml = "";
+          if (fetchEngine) {
+            rawHtml = await fetchHtml(url, {}, undefined, { fetchEngine });
+          } else {
+            try {
+              rawHtml = await fetchHtml(url, {}, undefined, { fetchEngine: "impit" });
+            } catch {
+              rawHtml = await fetchHtml(url, {}, undefined, { fetchEngine: "auto" });
+            }
+          }
           const $ = cheerio.load(rawHtml);
           $("script, style, svg, noscript, iframe").remove();
 
@@ -197,37 +202,19 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
           // 仅作为分析辅助，失败可忽略
         }
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: true,
-                  url,
-                  meta,
-                  htmlSnippetHint: htmlSnippet
-                    ? `以下为清洗后页面主体部分 HTML 片段（用于分析选择器）：\n${htmlSnippet}`
-                    : "未抓取到 HTML 片段，请尝试使用 preview_selector 直接调试。",
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        return jsonTextResult({
+          success: true,
+          url,
+          meta,
+          htmlSnippetHint: htmlSnippet
+            ? `以下为清洗后页面主体部分 HTML 片段（用于分析选择器）：\n${htmlSnippet}`
+            : "未抓取到 HTML 片段，请尝试使用 preview_selector 直接调试。",
+        });
       } catch (err) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                success: false,
-                error: err instanceof Error ? err.message : "抓取网站信息失败",
-              }),
-            },
-          ],
-        };
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "抓取网站信息失败",
+        });
       }
     }
   );
@@ -246,6 +233,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       dateSelector: z.string().optional().describe("发布时间选择器，如 time 或 span.date"),
       authorSelector: z.string().optional().describe("作者选择器，如 span.author"),
       authCredentialId: z.number().optional().describe("若目标网站需要登录 Cookie 或鉴权 Header，传入对应的凭据 ID"),
+      fetchEngine: fetchEngineSchema.optional().describe("指定抓取工具，默认 auto"),
+      fallbackToDirect: z.boolean().optional().describe("指定工具不可用时是否尝试内置直连 impit 兜底，默认 true"),
     },
     async ({
       url,
@@ -257,6 +246,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       dateSelector,
       authorSelector,
       authCredentialId,
+      fetchEngine,
+      fallbackToDirect,
     }) => {
       try {
         const selector: WebsiteRssSelector = {
@@ -270,12 +261,21 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
         };
 
         const authHeaders = resolveWebsiteAuthHeaders(authCredentialId);
-        const result = await scrapeWebsite({ url, selector, authHeaders, debug: true });
+        const result = await scrapeWebsite({
+          url,
+          selector,
+          authHeaders,
+          debug: true,
+          fetchEngine,
+          fallbackToDirect,
+        });
 
         return jsonTextResult({
           success: !result.error,
           error: result.error,
           executionTimeMs: result.executionTime,
+          usedEngine: result.debug?.usedEngine,
+          fallbackUsed: result.debug?.fallbackUsed ?? false,
           matchedContainerCount: result.debug?.containerCount ?? 0,
           matchedItemsCount: result.items.length,
           previewTopItems: result.items.slice(0, 5), // 展示前 5 条预览
@@ -307,6 +307,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       fetchInterval: z.number().optional().describe("刷新间隔时间（分钟），默认 60"),
       rssDescription: z.string().optional().describe("订阅源说明文字"),
       authCredentialId: z.number().optional().describe("授权凭据 ID"),
+      fetchEngine: fetchEngineSchema.optional().describe("指定抓取工具，默认 impit（内置直连）"),
+      fallbackToDirect: z.boolean().optional().describe("指定工具不可用时是否尝试内置直连 impit 兜底，默认 true"),
     },
     async ({
       title,
@@ -320,9 +322,13 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       fetchInterval = 60,
       rssDescription,
       authCredentialId,
+      fetchEngine = "impit",
+      fallbackToDirect = true,
     }) => {
       const db = getDb();
       const key = nanoid(8);
+      const normalizedEngine = normalizeFetchEngine(fetchEngine, "impit");
+      const renderMode = normalizedEngine === "impit" ? "static" : "rendered";
 
       const selector: WebsiteRssSelector = {
         selectorType: "css",
@@ -336,8 +342,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
 
       const stmt = db.prepare(`
         INSERT INTO website_rss_configs
-          (key, title, url, selector, renderMode, authCredentialId, fetchInterval, rssDescription, userId)
-        VALUES (?, ?, ?, ?, 'static', ?, ?, ?, ?)
+          (key, title, url, selector, renderMode, fetchEngine, fallbackToDirect, authCredentialId, fetchInterval, rssDescription, userId)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       const result = stmt.run(
@@ -345,39 +351,36 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
         title.trim(),
         url.trim(),
         JSON.stringify(selector),
+        renderMode,
+        normalizedEngine,
+        fallbackToDirect ? 1 : 0,
         authCredentialId ?? null,
         fetchInterval,
         rssDescription ?? null,
         user.id // 关联当前操作用户
       );
 
-      const created = db.prepare("SELECT id, key, title, url, fetchInterval, createdAt FROM website_rss_configs WHERE id = ?").get(result.lastInsertRowid) as WebsiteRssConfig;
+      const created = db
+        .prepare("SELECT id, key, title, url, fetchEngine, fallbackToDirect, fetchInterval, createdAt FROM website_rss_configs WHERE id = ?")
+        .get(result.lastInsertRowid) as WebsiteRssConfig;
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                success: true,
-                message: "RSS 订阅源创建成功！",
-                feed: created,
-                rssUrl: `/api/website/sub/${key}`,
-                jsonFeedUrl: `/api/website/sub/${key}?type=json`,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return jsonTextResult({
+        success: true,
+        message: "RSS 订阅源创建成功！",
+        feed: {
+          ...created,
+          fallbackToDirect: Boolean(created.fallbackToDirect),
+        },
+        rssUrl: `/api/website/sub/${key}`,
+        jsonFeedUrl: `/api/website/sub/${key}?type=json`,
+      });
     }
   );
 
   // ─── 5. 更新已有订阅源 ───────────────────────────────────────────────────
   server.tool(
     "feedhub_update_feed",
-    "更新已有订阅源的配置（例如网页改版时调整选择器、清除失效字段或修改凭据），更新后会自动清除该订阅源缓存，受用户权限保护。",
+    "更新已有订阅源的配置（例如网页改版时调整选择器、清除失效字段、修改抓取工具或凭据），更新后会自动清除该订阅源缓存，受用户权限保护。",
     {
       id: z.number().describe("订阅源 ID"),
       title: z.string().optional().describe("新的标题"),
@@ -392,6 +395,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       fetchInterval: z.number().optional().describe("新的抓取间隔分钟数"),
       authCredentialId: z.number().nullable().optional().describe("关联的授权凭据 ID，传 null 表示解除关联"),
       rssDescription: z.string().optional().describe("新的订阅源描述"),
+      fetchEngine: fetchEngineSchema.optional().describe("新的抓取工具（impit/auto/kitesurf/cloak/lightpanda/cdp/browserless）"),
+      fallbackToDirect: z.boolean().optional().describe("指定工具不可用时是否尝试内置直连 impit 兜底"),
     },
     async ({
       id,
@@ -407,6 +412,8 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       fetchInterval,
       authCredentialId,
       rssDescription,
+      fetchEngine,
+      fallbackToDirect,
     }) => {
       const db = getDb();
       const existing = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as WebsiteRssConfig | undefined;
@@ -427,6 +434,18 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       if (fetchInterval !== undefined) { updates.push("fetchInterval = ?"); params.push(fetchInterval); }
       if (authCredentialId !== undefined) { updates.push("authCredentialId = ?"); params.push(authCredentialId); }
       if (rssDescription !== undefined) { updates.push("rssDescription = ?"); params.push(rssDescription); }
+
+      const nextFetchEngine = fetchEngine !== undefined ? normalizeFetchEngine(fetchEngine, "auto") : undefined;
+      if (nextFetchEngine !== undefined) {
+        updates.push("fetchEngine = ?");
+        params.push(nextFetchEngine);
+        updates.push("renderMode = ?");
+        params.push(nextFetchEngine === "impit" ? "static" : "rendered");
+      }
+      if (fallbackToDirect !== undefined) {
+        updates.push("fallbackToDirect = ?");
+        params.push(fallbackToDirect ? 1 : 0);
+      }
 
       const hasSelectorChange =
         selectorType !== undefined ||
@@ -480,10 +499,16 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       const cache = await getCacheService();
       await cache.deletePattern(`website:${existing.key}:*`);
 
+      const currentFallback = fallbackToDirect !== undefined
+        ? fallbackToDirect
+        : (existing.fallbackToDirect === undefined || existing.fallbackToDirect === null ? true : Boolean(existing.fallbackToDirect));
+
       return jsonTextResult({
         success: true,
         message: "订阅源更新成功并已清除缓存",
         id,
+        fetchEngine: nextFetchEngine ?? normalizeFetchEngine(existing.fetchEngine, "auto"),
+        fallbackToDirect: currentFallback,
         selector: updatedSelector ?? parseWebsiteSelector(existing.selector),
         cacheCleared: true,
       });
@@ -493,21 +518,22 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   // ─── 6. 获取订阅源运行状态、当前选择器与最近抓取摘要 ──────────────────────────
   server.tool(
     "feedhub_get_feed_status",
-    "查询某个订阅源的抓取状态、当前保存的 CSS/XPath 选择器配置、上次抓到的条目数与错误详情。",
+    "查询某个订阅源的抓取状态、当前保存的抓取工具与选择器配置、系统可用抓取工具列表、上次抓到的条目数与错误详情。",
     {
       id: z.number().describe("订阅源 ID"),
     },
     async ({ id }) => {
       const db = getDb();
       const row = db.prepare(`
-        SELECT id, key, title, url, selector, renderMode, authCredentialId, headers, lastContent,
+        SELECT id, key, title, url, selector, renderMode, fetchEngine, fallbackToDirect, authCredentialId, headers, lastContent,
                lastFetchStatus, lastFetchError, lastFetchTime, fetchInterval, rssDescription, userId, createdAt, updatedAt
         FROM website_rss_configs
         WHERE id = ?
-      `).get(id) as (Omit<WebsiteRssConfig, "selector" | "headers"> & {
+      `).get(id) as (Omit<WebsiteRssConfig, "selector" | "headers" | "fallbackToDirect"> & {
         selector: string;
         headers: string | null;
         lastContent: string | null;
+        fallbackToDirect: number | null;
       }) | undefined;
 
       if (!row) {
@@ -546,6 +572,9 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
         title: row.title,
         url: row.url,
         renderMode: row.renderMode,
+        fetchEngine: normalizeFetchEngine(row.fetchEngine, "auto"),
+        fallbackToDirect: row.fallbackToDirect === null || row.fallbackToDirect === undefined ? true : Number(row.fallbackToDirect) !== 0,
+        availableFetchEngines: getAvailableFetchEngines(),
         authCredentialId: row.authCredentialId,
         customHeaderKeys,
         selector: parseWebsiteSelector(row.selector),
@@ -567,16 +596,19 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   // ─── 6.5 真实调试/刷新指定订阅源 ────────────────────────────────────────────
   server.tool(
     "feedhub_debug_feed",
-    "使用订阅源当前保存的 URL、选择器、鉴权凭据和自定义 Header 在服务端真实抓取一次，返回容器命中数、条目预览与字段级调试详情；可选立即写回数据库并清除缓存。",
+    "使用订阅源当前保存的 URL、选择器、抓取工具、鉴权凭据和自定义 Header 在服务端真实抓取一次，返回容器命中数、实际使用引擎与字段级调试详情；可选临时指定抓取工具试跑或立即写回数据库并清除缓存。",
     {
       id: z.number().describe("订阅源 ID"),
       refresh: z.boolean().optional().describe("是否将本次抓取结果写回数据库并清除缓存（相当于手动刷新），默认 false"),
+      fetchEngine: fetchEngineSchema.optional().describe("可选：临时覆盖本次调试使用的抓取工具（不会修改数据库配置）"),
+      fallbackToDirect: z.boolean().optional().describe("可选：临时覆盖本次调试是否允许直连兜底"),
     },
-    async ({ id, refresh = false }) => {
+    async ({ id, refresh = false, fetchEngine, fallbackToDirect }) => {
       const db = getDb();
-      const row = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as (Omit<WebsiteRssConfig, "selector" | "headers"> & {
+      const row = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as (Omit<WebsiteRssConfig, "selector" | "headers" | "fallbackToDirect"> & {
         selector: string;
         headers: string | null;
+        fallbackToDirect: number | null;
       }) | undefined;
 
       if (!row) {
@@ -590,8 +622,21 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       const selector = parseWebsiteSelector(row.selector);
       const customHeaders = parseWebsiteHeaders(row.headers);
       const authHeaders = resolveWebsiteAuthHeaders(row.authCredentialId, customHeaders);
+      const effectiveEngine = fetchEngine
+        ? normalizeFetchEngine(fetchEngine, "auto")
+        : normalizeFetchEngine(row.fetchEngine, "auto");
+      const effectiveFallback = fallbackToDirect !== undefined
+        ? fallbackToDirect
+        : (row.fallbackToDirect === null || row.fallbackToDirect === undefined ? true : Number(row.fallbackToDirect) !== 0);
 
-      const result = await scrapeWebsite({ url: row.url, selector, authHeaders, debug: true });
+      const result = await scrapeWebsite({
+        url: row.url,
+        selector,
+        authHeaders,
+        debug: true,
+        fetchEngine: effectiveEngine,
+        fallbackToDirect: effectiveFallback,
+      });
 
       if (refresh) {
         const now = new Date().toISOString();
@@ -621,6 +666,9 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
         key: row.key,
         title: row.title,
         url: row.url,
+        fetchEngine: effectiveEngine,
+        usedEngine: result.debug?.usedEngine,
+        fallbackUsed: result.debug?.fallbackUsed ?? false,
         refreshed: Boolean(refresh),
         error: result.error,
         executionTimeMs: result.executionTime,

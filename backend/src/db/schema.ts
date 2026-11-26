@@ -77,6 +77,8 @@ function initSchema(db: Database.Database) {
       url        TEXT NOT NULL,
       selector   TEXT NOT NULL DEFAULT '{}',
       renderMode TEXT NOT NULL DEFAULT 'static',
+      fetchEngine TEXT NOT NULL DEFAULT 'impit',
+      fallbackToDirect INTEGER NOT NULL DEFAULT 1,
       authCredentialId INTEGER,
       headers    TEXT,
       lastContent    TEXT,
@@ -146,6 +148,18 @@ function initSchema(db: Database.Database) {
 
   try {
     db.exec("ALTER TABLE website_rss_configs ADD COLUMN headers TEXT");
+  } catch {
+    // 字段已存在，忽略错误
+  }
+
+  try {
+    db.exec("ALTER TABLE website_rss_configs ADD COLUMN fetchEngine TEXT NOT NULL DEFAULT 'auto'");
+  } catch {
+    // 字段已存在，忽略错误
+  }
+
+  try {
+    db.exec("ALTER TABLE website_rss_configs ADD COLUMN fallbackToDirect INTEGER NOT NULL DEFAULT 1");
   } catch {
     // 字段已存在，忽略错误
   }

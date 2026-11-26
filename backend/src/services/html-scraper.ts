@@ -1,6 +1,6 @@
 import * as cheerio from "cheerio";
 import type { AnyNode } from "domhandler";
-import { FeedItem, WebsiteRssSelector, SelectorField, ScrapeResult, ScrapeDebugInfo, ScrapeItemDebug, ScrapeFieldDebug } from "../types/feed";
+import { FeedItem, WebsiteRssSelector, SelectorField, ScrapeResult, ScrapeDebugInfo, ScrapeItemDebug, ScrapeFieldDebug, FetchEngine, FetchEngineInfo } from "../types/feed";
 import { getDb } from "../db/schema";
 import { ChromeFetcher } from "./chrome-fetcher";
 import { BrowserlessFetcher } from "./browserless-fetcher";
@@ -8,14 +8,33 @@ import { KitesurfFetcher } from "./kitesurf-fetcher";
 import { resolveRelativeUrl } from "../utils/url";
 
 /**
- * 网页抓取服务 - 带诊断和调试支持
+ * 网页抓取服务 - 支持按监控源指定抓取工具、状态/拦截页检测与防空覆盖兜底
  */
+
+export const VALID_FETCH_ENGINES: readonly FetchEngine[] = [
+  "impit",
+  "auto",
+  "kitesurf",
+  "cloak",
+  "lightpanda",
+  "cdp",
+  "browserless",
+];
+
+export function normalizeFetchEngine(value: unknown, fallback: FetchEngine = "auto"): FetchEngine {
+  if (typeof value === "string" && (VALID_FETCH_ENGINES as readonly string[]).includes(value)) {
+    return value as FetchEngine;
+  }
+  return fallback;
+}
 
 interface ScrapeOptions {
   url: string;
   selector: WebsiteRssSelector;
   authHeaders?: Record<string, string>;
   debug?: boolean;
+  fetchEngine?: FetchEngine;
+  fallbackToDirect?: boolean;
 }
 
 interface ExtractFieldResult {
@@ -37,27 +56,353 @@ const addLog = (logs: string[], msg: string) => {
   logs.push(`[${new Date().toISOString().slice(11, 19)}] ${msg}`);
 };
 
-export async function scrapeWebsite({ url, selector, authHeaders = {}, debug = false }: ScrapeOptions): Promise<ScrapeResult> {
-  const startTime = Date.now();
-  const logs: string[] = [];
-  addLog(logs, `开始抓取网站: ${url}`);
-  addLog(logs, `解析模式: ${selector.selectorType}`);
+function loadFetcherSettings(): Record<string, string> {
+  const db = getDb();
+  const rows = db.prepare(
+    "SELECT key, value FROM system_settings WHERE key IN ('cloak_enabled', 'cloak_url', 'kitesurf_enabled', 'kitesurf_url', 'kitesurf_token', 'cdp_enabled', 'cdp_url', 'browserless_enabled', 'browserless_url', 'browserless_token', 'lightpanda_enabled', 'lightpanda_url')"
+  ).all() as { key: string; value: string }[];
 
-  let html: string;
-  try {
-    html = await fetchHtml(url, authHeaders, logs);
-    addLog(logs, `获取 HTML 成功, 长度: ${html.length} 字符`);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    addLog(logs, `网络请求失败: ${message}`);
-    return { items: [], error: `网络请求失败: ${message}`, executionTime: Date.now() - startTime };
+  const settings: Record<string, string> = {};
+  for (const row of rows) {
+    settings[row.key] = row.value;
+  }
+  return settings;
+}
+
+export function getAvailableFetchEngines(): FetchEngineInfo[] {
+  const settings = loadFetcherSettings();
+  return [
+    {
+      id: "impit",
+      name: "内置直连 (impit)",
+      description: "Chrome 指纹伪装 HTTP 直连，速度快，适合静态网页与接口站",
+      enabled: true,
+      builtin: true,
+    },
+    {
+      id: "auto",
+      name: "自动调度 (按集成服务优先级)",
+      description: "按全局集成优先级依次尝试已启用的浏览器，最后由内置直连兜底",
+      enabled: true,
+      builtin: true,
+    },
+    {
+      id: "kitesurf",
+      name: "Cloudflare Kitesurf",
+      description: "Cloudflare Browser Rendering 云端无头浏览器",
+      enabled: settings.kitesurf_enabled === "1" && Boolean(settings.kitesurf_url?.trim()) && Boolean(settings.kitesurf_token?.trim()),
+    },
+    {
+      id: "cloak",
+      name: "CloakBrowser",
+      description: "防关联指纹浏览器 (Stealth CDP)",
+      enabled: settings.cloak_enabled === "1" && Boolean(settings.cloak_url?.trim()),
+    },
+    {
+      id: "lightpanda",
+      name: "Lightpanda",
+      description: "极速轻量级无头浏览器",
+      enabled: settings.lightpanda_enabled === "1" && Boolean(settings.lightpanda_url?.trim()),
+    },
+    {
+      id: "cdp",
+      name: "Chrome 远程调试 (CDP)",
+      description: "连接本地或远程 Chrome 实例，可复用已登录会话",
+      enabled: settings.cdp_enabled === "1" && Boolean(settings.cdp_url?.trim()),
+    },
+    {
+      id: "browserless",
+      name: "Browserless",
+      description: "私有化或云端 Browserless Chrome 服务",
+      enabled: settings.browserless_enabled === "1" && Boolean(settings.browserless_url?.trim()),
+    },
+  ];
+}
+
+export function detectBlockedHtmlError(html: string): string | null {
+  if (!html) return null;
+
+  const isCloudflareErrorPage =
+    (html.includes('id="cf-wrapper"') || html.includes('id="cf-error-details"')) &&
+    (html.includes("Access denied") ||
+      html.includes("banned your IP") ||
+      /data-translate="error"/i.test(html) ||
+      html.includes("Attention Required"));
+
+  if (isCloudflareErrorPage) {
+    const code =
+      html.match(/data-translate="error"[^>]*>[^<]*<\/span>\s*<span[^>]*>(\d+)<\/span>/i)?.[1] ??
+      html.match(/Error\s+(\d{3,4})/i)?.[1];
+    const reason = html.match(/<h2[^>]*>([^<]+)<\/h2>/i)?.[1]?.trim();
+    const detail = [code ? `Error ${code}` : "", reason || ""].filter(Boolean).join(": ");
+    return detail ? `目标站点拒绝访问 (Cloudflare ${detail})` : "目标站点拒绝访问 (Cloudflare 拦截)";
   }
 
-  const result = selector.selectorType === "xpath"
-    ? await runXPathScraping(html, selector, url, startTime, debug, logs)
-    : await runCheerioScraping(html, selector, url, startTime, debug, logs);
+  const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() || "";
+  const isChallengePage =
+    html.length < 30000 &&
+    (/just a moment/i.test(titleMatch) || /attention required.*cloudflare/i.test(titleMatch)) &&
+    (html.includes("challenge-platform") ||
+      html.includes("cf-browser-verification") ||
+      html.includes("turnstile") ||
+      html.includes("cf_chl_"));
 
+  if (isChallengePage) {
+    return "目标站点触发了 Cloudflare 安全验证拦截页";
+  }
+
+  return null;
+}
+
+async function fetchWithSingleEngine(
+  engine: Exclude<FetchEngine, "auto">,
+  url: string,
+  headers: Record<string, string>,
+  settings: Record<string, string>,
+  logs?: string[]
+): Promise<string> {
+  const log = (msg: string) => {
+    console.log(`[html-scraper] ${msg}`);
+    if (logs) addLog(logs, msg);
+  };
+  const logError = (msg: string) => {
+    console.error(`[html-scraper] ${msg}`);
+    if (logs) addLog(logs, `错误: ${msg}`);
+  };
+
+  const assertNotBlocked = (html: string, engineLabel: string): string => {
+    const blockedReason = detectBlockedHtmlError(html);
+    if (blockedReason) {
+      throw new Error(`${engineLabel} 返回拦截页: ${blockedReason}`);
+    }
+    return html;
+  };
+
+  switch (engine) {
+    case "kitesurf": {
+      if (settings.kitesurf_enabled !== "1" || !settings.kitesurf_url || !settings.kitesurf_token) {
+        throw new Error("指定的抓取工具 (Cloudflare Kitesurf) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 Cloudflare Kitesurf 抓取: ${url}`);
+        const fetcher = new KitesurfFetcher(settings.kitesurf_url, settings.kitesurf_token);
+        const res = assertNotBlocked(await fetcher.fetch(url, 30000, headers), "Cloudflare Kitesurf");
+        log("Cloudflare Kitesurf 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`Cloudflare Kitesurf 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "cloak": {
+      const cloakUrl = settings.cloak_url || "http://localhost:9122";
+      if (settings.cloak_enabled !== "1" || !cloakUrl) {
+        throw new Error("指定的抓取工具 (CloakBrowser) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 CloakBrowser 抓取: ${url}`);
+        const fetcher = new ChromeFetcher(cloakUrl);
+        const res = assertNotBlocked(await fetcher.fetch(url, headers), "CloakBrowser");
+        log("CloakBrowser 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`CloakBrowser 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "lightpanda": {
+      const lightpandaUrl = settings.lightpanda_url || "http://localhost:9222";
+      if (settings.lightpanda_enabled !== "1" || !lightpandaUrl) {
+        throw new Error("指定的抓取工具 (Lightpanda) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 Lightpanda 抓取: ${url}`);
+        const fetcher = new ChromeFetcher(lightpandaUrl);
+        const res = assertNotBlocked(await fetcher.fetch(url, headers), "Lightpanda");
+        log("Lightpanda 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`Lightpanda 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "cdp": {
+      const cdpUrl = settings.cdp_url || "http://localhost:9222";
+      if (settings.cdp_enabled !== "1" || !cdpUrl) {
+        throw new Error("指定的抓取工具 (Chrome CDP) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 Chrome CDP 抓取: ${url}`);
+        const fetcher = new ChromeFetcher(cdpUrl);
+        const res = assertNotBlocked(await fetcher.fetch(url, headers), "Chrome CDP");
+        log("Chrome CDP 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`Chrome CDP 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "browserless": {
+      const browserlessUrl = settings.browserless_url || "http://localhost:3000";
+      const browserlessToken = settings.browserless_token || "";
+      if (settings.browserless_enabled !== "1" || !browserlessUrl) {
+        throw new Error("指定的抓取工具 (Browserless) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 Browserless 抓取: ${url}`);
+        const fetcher = new BrowserlessFetcher(browserlessUrl, browserlessToken);
+        const res = assertNotBlocked(await fetcher.fetch(url, headers), "Browserless");
+        log("Browserless 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`Browserless 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "impit": {
+      try {
+        log(`使用 impit (Chrome 指纹模拟) 抓取: ${url}`);
+        const { Impit } = require("impit");
+        const client = new Impit({ browser: "chrome", timeout: 30000 });
+        const response = await client.fetch(url, { headers });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+        const text = assertNotBlocked(await response.text(), "impit");
+        log("impit 抓取成功");
+        return text;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`impit 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+  }
+}
+
+async function parseFetchedHtml(
+  html: string,
+  selector: WebsiteRssSelector,
+  url: string,
+  startTime: number,
+  debug: boolean,
+  logs: string[],
+  usedEngine?: FetchEngine,
+  fallbackUsed?: boolean
+): Promise<ScrapeResult> {
+  const result = selector.selectorType === "xpath"
+    ? await runXPathScraping(html, selector, url, startTime, debug, logs, usedEngine, fallbackUsed)
+    : await runCheerioScraping(html, selector, url, startTime, debug, logs, usedEngine, fallbackUsed);
   return result;
+}
+
+export async function scrapeWebsite({
+  url,
+  selector,
+  authHeaders = {},
+  debug = false,
+  fetchEngine = "auto",
+  fallbackToDirect = true,
+}: ScrapeOptions): Promise<ScrapeResult> {
+  const startTime = Date.now();
+  const logs: string[] = [];
+  const engine = normalizeFetchEngine(fetchEngine, "auto");
+
+  addLog(logs, `开始抓取网站: ${url}`);
+  addLog(logs, `解析模式: ${selector.selectorType}`);
+  addLog(
+    logs,
+    `抓取引擎: ${engine}${engine !== "auto" && engine !== "impit" ? ` (直连兜底: ${fallbackToDirect ? "开启" : "关闭"})` : ""}`
+  );
+
+  const createEmptyDebug = (usedEngine?: FetchEngine, fallbackUsed?: boolean): ScrapeDebugInfo => ({
+    htmlLength: 0,
+    containerCount: 0,
+    selectorType: selector.selectorType === "xpath" ? "xpath" : "css",
+    usedEngine,
+    fallbackUsed,
+    items: [],
+    logs,
+  });
+
+  if (engine === "auto" || engine === "impit") {
+    try {
+      const html = await fetchHtml(url, authHeaders, logs, { fetchEngine: engine });
+      addLog(logs, `获取 HTML 成功, 长度: ${html.length} 字符`);
+      return await parseFetchedHtml(html, selector, url, startTime, debug, logs, engine, false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addLog(logs, `网络请求失败: ${message}`);
+      return {
+        items: [],
+        error: `网络请求失败: ${message}`,
+        executionTime: Date.now() - startTime,
+        debug: debug ? createEmptyDebug(engine, false) : undefined,
+      };
+    }
+  }
+
+  const settings = loadFetcherSettings();
+  let primaryError = "";
+
+  try {
+    const html = await fetchWithSingleEngine(engine, url, authHeaders, settings, logs);
+    addLog(logs, `获取 HTML 成功, 长度: ${html.length} 字符`);
+    return await parseFetchedHtml(html, selector, url, startTime, debug, logs, engine, false);
+  } catch (err: unknown) {
+    primaryError = err instanceof Error ? err.message : String(err);
+  }
+
+  if (!fallbackToDirect) {
+    addLog(logs, `指定工具 (${engine}) 失败且未开启直连兜底: ${primaryError}`);
+    return {
+      items: [],
+      error: primaryError,
+      executionTime: Date.now() - startTime,
+      debug: debug ? createEmptyDebug(engine, false) : undefined,
+    };
+  }
+
+  addLog(logs, `指定工具 (${engine}) 失败 (${primaryError})，尝试内置直连 (impit) 兜底...`);
+  try {
+    const fallbackHtml = await fetchWithSingleEngine("impit", url, authHeaders, settings, logs);
+    addLog(logs, `兜底直连获取 HTML 成功, 长度: ${fallbackHtml.length} 字符`);
+    const fallbackResult = await parseFetchedHtml(fallbackHtml, selector, url, startTime, debug, logs, "impit", true);
+
+    if (!fallbackResult.error && fallbackResult.items.length > 0) {
+      addLog(logs, `已通过内置直连 (impit) 兜底成功解析 ${fallbackResult.items.length} 条`);
+      return fallbackResult;
+    }
+
+    const fallbackReason = fallbackResult.error || "兜底抓取解析出 0 条有效条目";
+    addLog(logs, `直连兜底未获取到有效内容 (${fallbackReason})，保留原工具报错`);
+    return {
+      items: [],
+      error: `${primaryError}（直连兜底未获取到有效内容：${fallbackReason}）`,
+      executionTime: Date.now() - startTime,
+      debug: debug
+        ? {
+            ...(fallbackResult.debug ?? createEmptyDebug("impit", true)),
+            usedEngine: engine,
+            fallbackUsed: true,
+          }
+        : undefined,
+    };
+  } catch (fbErr: unknown) {
+    const fallbackReason = fbErr instanceof Error ? fbErr.message : String(fbErr);
+    addLog(logs, `直连兜底请求失败 (${fallbackReason})，保留原工具报错`);
+    return {
+      items: [],
+      error: `${primaryError}（直连兜底失败：${fallbackReason}）`,
+      executionTime: Date.now() - startTime,
+      debug: debug ? createEmptyDebug(engine, true) : undefined,
+    };
+  }
 }
 
 async function runCheerioScraping(
@@ -66,11 +411,13 @@ async function runCheerioScraping(
   baseUrl: string,
   startTime: number,
   debug: boolean,
-  logs: string[]
+  logs: string[],
+  usedEngine?: FetchEngine,
+  fallbackUsed?: boolean
 ): Promise<ScrapeResult> {
   try {
     addLog(logs, "加载 cheerio 模块成功，开始解析 HTML...");
-    return parseWithCheerio(html, selector, baseUrl, startTime, debug, logs);
+    return parseWithCheerio(html, selector, baseUrl, startTime, debug, logs, usedEngine, fallbackUsed);
   } catch (error) {
     console.error("Scraping parse error:", error);
     const message = error instanceof Error ? error.message : String(error);
@@ -85,7 +432,9 @@ async function runXPathScraping(
   baseUrl: string,
   startTime: number,
   debug: boolean,
-  logs: string[]
+  logs: string[],
+  usedEngine?: FetchEngine,
+  fallbackUsed?: boolean
 ): Promise<ScrapeResult> {
   const xpathModule = await tryLoadXpath();
   const xmldomModule = await tryLoadXmldom();
@@ -95,7 +444,7 @@ async function runXPathScraping(
   }
   try {
     addLog(logs, "加载 XPath 解析依赖包成功，开始解析 XML/HTML...");
-    return parseWithXPath(html, selector, baseUrl, xpathModule, xmldomModule, startTime, debug, logs);
+    return parseWithXPath(html, selector, baseUrl, xpathModule, xmldomModule, startTime, debug, logs, usedEngine, fallbackUsed);
   } catch (error) {
     console.error("Scraping parse XPath error:", error);
     const message = error instanceof Error ? error.message : String(error);
@@ -107,140 +456,65 @@ async function runXPathScraping(
 export async function fetchHtml(
   url: string,
   headers: Record<string, string> = {},
-  logs?: string[]
+  logs?: string[],
+  options?: { fetchEngine?: FetchEngine }
 ): Promise<string> {
-  const db = getDb();
-  
-  // 1. 读取设置
-  const rows = db.prepare("SELECT key, value FROM system_settings WHERE key IN ('cloak_enabled', 'cloak_url', 'kitesurf_enabled', 'kitesurf_url', 'kitesurf_token', 'cdp_enabled', 'cdp_url', 'browserless_enabled', 'browserless_url', 'browserless_token', 'lightpanda_enabled', 'lightpanda_url')").all() as { key: string; value: string }[];
-  
-  const settings: Record<string, string> = {};
-  for (const row of rows) {
-    settings[row.key] = row.value;
-  }
+  const settings = loadFetcherSettings();
+  const engine = normalizeFetchEngine(options?.fetchEngine, "auto");
 
-  const cloakEnabled = settings.cloak_enabled === "1";
-  const cloakUrl = settings.cloak_url || "http://localhost:9122";
-  const kitesurfEnabled = settings.kitesurf_enabled === "1";
-  const kitesurfUrl = settings.kitesurf_url || "";
-  const kitesurfToken = settings.kitesurf_token || "";
-  const lightpandaEnabled = settings.lightpanda_enabled === "1";
-  const lightpandaUrl = settings.lightpanda_url || "http://localhost:9222";
-  const cdpEnabled = settings.cdp_enabled === "1";
-  const cdpUrl = settings.cdp_url || "http://localhost:9222";
-  const browserlessEnabled = settings.browserless_enabled === "1";
-  const browserlessUrl = settings.browserless_url || "http://localhost:3000";
-  const browserlessToken = settings.browserless_token || "";
+  if (engine !== "auto") {
+    return await fetchWithSingleEngine(engine, url, headers, settings, logs);
+  }
 
   const errors: string[] = [];
+  const autoCandidates: Array<{
+    id: Exclude<FetchEngine, "auto">;
+    label: string;
+    enabled: boolean;
+  }> = [
+    {
+      id: "kitesurf",
+      label: "Kitesurf",
+      enabled: settings.kitesurf_enabled === "1" && Boolean(settings.kitesurf_url) && Boolean(settings.kitesurf_token),
+    },
+    {
+      id: "cloak",
+      label: "CloakBrowser",
+      enabled: settings.cloak_enabled === "1" && Boolean(settings.cloak_url || "http://localhost:9122"),
+    },
+    {
+      id: "lightpanda",
+      label: "Lightpanda",
+      enabled: settings.lightpanda_enabled === "1" && Boolean(settings.lightpanda_url || "http://localhost:9222"),
+    },
+    {
+      id: "cdp",
+      label: "CDP",
+      enabled: settings.cdp_enabled === "1" && Boolean(settings.cdp_url || "http://localhost:9222"),
+    },
+    {
+      id: "browserless",
+      label: "Browserless",
+      enabled: settings.browserless_enabled === "1" && Boolean(settings.browserless_url || "http://localhost:3000"),
+    },
+    {
+      id: "impit",
+      label: "impit",
+      enabled: true,
+    },
+  ];
 
-  const log = (msg: string) => {
-    console.log(`[html-scraper] ${msg}`);
-    if (logs) {
-      addLog(logs, msg);
-    }
-  };
-  const logError = (msg: string) => {
-    console.error(`[html-scraper] ${msg}`);
-    if (logs) {
-      addLog(logs, `错误: ${msg}`);
-    }
-  };
-
-  // 2. 尝试 Cloudflare Kitesurf（云端高性能无头浏览器，最高优先级）
-  if (kitesurfEnabled && kitesurfUrl && kitesurfToken) {
+  for (const candidate of autoCandidates) {
+    if (!candidate.enabled) continue;
     try {
-      log(`尝试使用 Cloudflare Kitesurf 抓取: ${url}`);
-      const fetcher = new KitesurfFetcher(kitesurfUrl, kitesurfToken);
-      const res = await fetcher.fetch(url, 30000, headers);
-      log(`Cloudflare Kitesurf 抓取成功`);
-      return res;
+      return await fetchWithSingleEngine(candidate.id, url, headers, settings, logs);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "未知错误";
-      logError(`Cloudflare Kitesurf 抓取失败: ${message}`);
-      errors.push(`Kitesurf 失败: ${message}`);
+      errors.push(`${candidate.label} 失败: ${message}`);
     }
   }
 
-  // 3. 尝试 CloakBrowser（次高优先级）
-  if (cloakEnabled && cloakUrl) {
-    try {
-      log(`尝试使用 CloakBrowser 抓取: ${url}`);
-      const fetcher = new ChromeFetcher(cloakUrl);
-      const res = await fetcher.fetch(url, headers);
-      log(`CloakBrowser 抓取成功`);
-      return res;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "未知错误";
-      logError(`CloakBrowser 抓取失败: ${message}`);
-      errors.push(`CloakBrowser 失败: ${message}`);
-    }
-  }
-
-
-  // 3. 尝试 Lightpanda（优先级低于 CloakBrowser，但高于 Chrome CDP）
-  if (lightpandaEnabled && lightpandaUrl) {
-    try {
-      log(`尝试使用 Lightpanda 抓取: ${url}`);
-      const fetcher = new ChromeFetcher(lightpandaUrl);
-      const res = await fetcher.fetch(url, headers);
-      log(`Lightpanda 抓取成功`);
-      return res;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "未知错误";
-      logError(`Lightpanda 抓取失败: ${message}`);
-      errors.push(`Lightpanda 失败: ${message}`);
-    }
-  }
-
-  // 4. 尝试 CDP
-  if (cdpEnabled && cdpUrl) {
-    try {
-      log(`尝试使用 Chrome CDP 抓取: ${url}`);
-      const fetcher = new ChromeFetcher(cdpUrl);
-      const res = await fetcher.fetch(url, headers);
-      log(`Chrome CDP 抓取成功`);
-      return res;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "未知错误";
-      logError(`Chrome CDP 抓取失败: ${message}`);
-      errors.push(`CDP 失败: ${message}`);
-    }
-  }
-
-  // 5. 尝试 Browserless
-  if (browserlessEnabled && browserlessUrl) {
-    try {
-      log(`尝试使用 Browserless 抓取: ${url}`);
-      const fetcher = new BrowserlessFetcher(browserlessUrl, browserlessToken);
-      const res = await fetcher.fetch(url, headers);
-      log(`Browserless 抓取成功`);
-      return res;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "未知错误";
-      logError(`Browserless 抓取失败: ${message}`);
-      errors.push(`Browserless 失败: ${message}`);
-    }
-  }
-
-  // 6. 使用 impit（Apify / Crawlee 官方浏览器指纹伪装 HTTP 客户端，作为 HTTP 终极兜底）
-  try {
-    log(`使用 impit (Chrome 指纹模拟) 抓取: ${url}`);
-    const { Impit } = require("impit");
-    const client = new Impit({ browser: "chrome", timeout: 30000 });
-    const response = await client.fetch(url, { headers });
-    if (response.ok) {
-      const text = await response.text();
-      log(`impit 抓取成功`);
-      return text;
-    }
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "未知错误";
-    logError(`impit 抓取失败: ${message}`);
-    errors.push(`impit 失败: ${message}`);
-    throw new Error(`所有抓取方式均失败: ${errors.join(" | ")}`);
-  }
+  throw new Error(`所有抓取方式均失败: ${errors.join(" | ")}`);
 }
 
 async function tryLoadXpath(): Promise<XPathModule | null> {
@@ -265,7 +539,9 @@ function parseWithCheerio(
   baseUrl: string,
   startTime: number,
   debug: boolean,
-  logs: string[]
+  logs: string[],
+  usedEngine?: FetchEngine,
+  fallbackUsed?: boolean
 ): ScrapeResult {
   const $ = cheerio.load(html);
   const items: FeedItem[] = [];
@@ -284,6 +560,8 @@ function parseWithCheerio(
     htmlLength: html.length,
     containerCount: containerNodes.length,
     selectorType: "css",
+    usedEngine,
+    fallbackUsed,
     items: debugItems,
     logs,
     htmlSource: html.length > 200000
@@ -477,7 +755,9 @@ function parseWithXPath(
   xmldomModule: XmlDomModule,
   startTime: number,
   debug: boolean,
-  logs: string[]
+  logs: string[],
+  usedEngine?: FetchEngine,
+  fallbackUsed?: boolean
 ): ScrapeResult {
   const $ = cheerio.load(html);
   const cleanXml = $.xml();
@@ -499,6 +779,8 @@ function parseWithXPath(
     htmlLength: html.length,
     containerCount: nodeCount,
     selectorType: "xpath",
+    usedEngine,
+    fallbackUsed,
     items: debugItems,
     logs,
     htmlSource: html.length > 200000

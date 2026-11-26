@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import { Play, RefreshCw, CheckCircle2, XCircle, ChevronDown, ChevronUp, KeyRound, Globe, Save, HelpCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { WebsiteRssSelector, SelectorField, ScrapeResult, AuthCredential, FeedItem } from "@/types/feed";
+import { WebsiteRssSelector, SelectorField, ScrapeResult, AuthCredential, FeedItem, FetchEngine, FetchEngineInfo } from "@/types/feed";
 import { websiteRssApi, authCredentialApi } from "@/lib/feed-api";
 import { cn } from "@/lib/utils";
 import DiagnosticReport from "./DiagnosticReport";
@@ -13,7 +13,15 @@ interface Props {
   initialSelector: WebsiteRssSelector;
   initialAuthId?: number;
   initialHeaders?: Record<string, string>;
-  onApply?: (selector: WebsiteRssSelector, authId?: number, headers?: Record<string, string>) => void;
+  initialFetchEngine?: FetchEngine;
+  initialFallbackToDirect?: boolean;
+  onApply?: (
+    selector: WebsiteRssSelector,
+    authId?: number,
+    headers?: Record<string, string>,
+    fetchEngine?: FetchEngine,
+    fallbackToDirect?: boolean
+  ) => void;
   onClose: () => void;
 }
 
@@ -26,11 +34,23 @@ const defaultSelector = (): WebsiteRssSelector => ({
   date: { selector: "", extractType: "text" },
 });
 
-export default function SelectorDebugger({ initialUrl, initialSelector, initialAuthId, initialHeaders, onApply, onClose }: Props) {
+export default function SelectorDebugger({
+  initialUrl,
+  initialSelector,
+  initialAuthId,
+  initialHeaders,
+  initialFetchEngine,
+  initialFallbackToDirect,
+  onApply,
+  onClose,
+}: Props) {
   const [url, setUrl] = useState(initialUrl);
   const [selector, setSelector] = useState<WebsiteRssSelector>({ ...defaultSelector(), ...initialSelector });
   const [authId, setAuthId] = useState<number | undefined>(initialAuthId);
   const [headers, setHeaders] = useState<Record<string, string>>(initialHeaders ?? {});
+  const [fetchEngine, setFetchEngine] = useState<FetchEngine>(initialFetchEngine ?? "auto");
+  const [fallbackToDirect, setFallbackToDirect] = useState<boolean>(initialFallbackToDirect ?? true);
+  const [fetchEngines, setFetchEngines] = useState<FetchEngineInfo[]>([]);
   const [credentials, setCredentials] = useState<AuthCredential[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<ScrapeResult | null>(null);
@@ -38,11 +58,19 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
   const [expandedItems, setExpandedItems] = useState<Set<number>>(new Set());
   const [activeTab, setActiveTab] = useState<"preview" | "diagnostics">("preview");
 
-  // 加载凭证列表
+  // 加载凭证列表与抓取引擎
   useEffect(() => {
     authCredentialApi.list()
       .then(setCredentials)
       .catch((err) => console.error("加载授权凭证失败", err));
+    websiteRssApi.listFetchEngines()
+      .then(setFetchEngines)
+      .catch(() => {
+        setFetchEngines([
+          { id: "impit", name: "内置直连 (impit)", description: "", enabled: true, builtin: true },
+          { id: "auto", name: "自动调度 (按集成服务优先级)", description: "", enabled: true, builtin: true },
+        ]);
+      });
   }, []);
 
   const updateSelector = (updates: Partial<WebsiteRssSelector>) => {
@@ -79,6 +107,8 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
         selector,
         authCredentialId: authId,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
+        fetchEngine,
+        fallbackToDirect,
       });
       setResult(res);
       if (res.error) {
@@ -95,7 +125,7 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
     } finally {
       setIsRunning(false);
     }
-  }, [url, selector, authId, headers]);
+  }, [url, selector, authId, headers, fetchEngine, fallbackToDirect]);
 
   const toggleItem = (idx: number) => {
     setExpandedItems((prev) => {
@@ -107,7 +137,7 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
 
   const handleApply = () => {
     if (onApply) {
-      onApply(selector, authId, headers);
+      onApply(selector, authId, headers, fetchEngine, fallbackToDirect);
     }
     onClose();
   };
@@ -154,6 +184,43 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
                 <option key={c.id} value={c.id}>{c.name} ({c.authType})</option>
               ))}
             </select>
+          </div>
+
+          {/* Fetch Engine Select */}
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-semibold text-tx-secondary uppercase tracking-wider">
+              抓取工具
+            </label>
+            <select
+              value={fetchEngine}
+              onChange={(e) => setFetchEngine(e.target.value as FetchEngine)}
+              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-app-border bg-app-bg text-tx-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+            >
+              {(fetchEngines.length > 0
+                ? fetchEngines
+                : [
+                    { id: "impit" as FetchEngine, name: "内置直连 (impit)", description: "", enabled: true, builtin: true },
+                    { id: "auto" as FetchEngine, name: "自动调度 (按集成服务优先级)", description: "", enabled: true, builtin: true },
+                  ]
+              )
+                .filter((engine) => engine.enabled || engine.id === fetchEngine)
+                .map((engine) => (
+                  <option key={engine.id} value={engine.id}>
+                    {engine.name}{!engine.enabled ? "（未启用）" : ""}
+                  </option>
+                ))}
+            </select>
+            {fetchEngine !== "impit" && fetchEngine !== "auto" && (
+              <label className="flex items-center gap-1.5 pt-0.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={fallbackToDirect}
+                  onChange={(e) => setFallbackToDirect(e.target.checked)}
+                  className="w-3 h-3 rounded border-app-border text-accent-primary focus:ring-accent-primary"
+                />
+                <span className="text-[11px] text-tx-secondary">工具不可用时尝试直连兜底</span>
+              </label>
+            )}
           </div>
 
           {/* Custom Headers */}
@@ -308,6 +375,11 @@ export default function SelectorDebugger({ initialUrl, initialSelector, initialA
 
           {result && (
             <div className="flex items-center gap-2">
+              {result.debug?.usedEngine && (
+                <Badge variant="outline" className="text-xs">
+                  引擎: {result.debug.usedEngine}{result.debug.fallbackUsed ? " (直连兜底)" : ""}
+                </Badge>
+              )}
               <Badge variant="outline" className="text-xs">
                 抓取耗时: {result.executionTime}ms
               </Badge>

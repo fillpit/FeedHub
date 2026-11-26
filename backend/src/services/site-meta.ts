@@ -1,10 +1,8 @@
 import * as cheerio from "cheerio";
 import { fetchHtml as fetchHtmlWithEngine } from "./html-scraper";
+import type { FetchEngine } from "../types/feed";
 
-const FETCH_TIMEOUT_MS = 10000;
 const DEFAULT_FAVICON_PATH = "/favicon.ico";
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36";
 
 export interface SiteMetaResult {
   readonly title: string;
@@ -12,8 +10,15 @@ export interface SiteMetaResult {
   readonly favicon: string;
 }
 
-const fetchHtml = async (url: string): Promise<string> => {
-  return await fetchHtmlWithEngine(url);
+const fetchHtml = async (url: string, fetchEngine?: FetchEngine): Promise<string> => {
+  if (fetchEngine) {
+    return await fetchHtmlWithEngine(url, {}, undefined, { fetchEngine });
+  }
+  try {
+    return await fetchHtmlWithEngine(url, {}, undefined, { fetchEngine: "impit" });
+  } catch {
+    return await fetchHtmlWithEngine(url, {}, undefined, { fetchEngine: "auto" });
+  }
 };
 
 const extractTitle = ($: cheerio.CheerioAPI): string => {
@@ -49,7 +54,7 @@ const extractFavicon = ($: cheerio.CheerioAPI, baseUrlStr: string): string => {
   }
 };
 
-export const fetchSiteMeta = async (url: string): Promise<SiteMetaResult> => {
+export const fetchSiteMeta = async (url: string, fetchEngine?: FetchEngine): Promise<SiteMetaResult> => {
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
@@ -57,7 +62,7 @@ export const fetchSiteMeta = async (url: string): Promise<SiteMetaResult> => {
     throw new Error("无效的 URL 格式");
   }
 
-  const html = await fetchHtml(url);
+  const html = await fetchHtml(url, fetchEngine);
   const $ = cheerio.load(html);
   const extractedTitle = extractTitle($);
   const extractedDesc = extractDescription($);

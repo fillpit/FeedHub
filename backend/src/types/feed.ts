@@ -66,6 +66,23 @@ export interface WebsiteRssSelector {
   date?: SelectorField;
 }
 
+export type FetchEngine =
+  | "impit"
+  | "auto"
+  | "kitesurf"
+  | "cloak"
+  | "lightpanda"
+  | "cdp"
+  | "browserless";
+
+export interface FetchEngineInfo {
+  id: FetchEngine;
+  name: string;
+  description: string;
+  enabled: boolean;
+  builtin?: boolean;
+}
+
 export interface WebsiteRssConfig {
   id: number;
   key: string;
@@ -73,6 +90,8 @@ export interface WebsiteRssConfig {
   url: string;
   selector: WebsiteRssSelector;
   renderMode: "static" | "rendered";
+  fetchEngine?: FetchEngine;
+  fallbackToDirect?: boolean;
   authCredentialId?: number;
   headers?: Record<string, string>;
   lastContent?: string;
@@ -165,6 +184,8 @@ export interface ScrapeDebugInfo {
   htmlLength: number;
   containerCount: number;
   selectorType: "css" | "xpath";
+  usedEngine?: FetchEngine;
+  fallbackUsed?: boolean;
   items: ScrapeItemDebug[];
   logs: string[];
   htmlSource?: string;

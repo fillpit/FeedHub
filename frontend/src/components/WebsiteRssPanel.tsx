@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback, useRef } from "react";
 import { Globe, Plus, Trash2, Edit2, Copy, Check, RefreshCw, Download, Upload } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Button } from "@/components/ui/button";
-import { WebsiteRssConfig, WebsiteRssCreate } from "@/types/feed";
+import { WebsiteRssConfig, WebsiteRssCreate, FetchEngine } from "@/types/feed";
 import { websiteRssApi, getWebsiteFeedUrl } from "@/lib/feed-api";
 import { cn, copyToClipboard } from "@/lib/utils";
 import WebsiteRssForm from "./WebsiteRssForm";
@@ -94,7 +94,8 @@ export default function WebsiteRssPanel() {
         version: 1, exportAt: new Date().toISOString(),
         configs: selectedConfigs.map((c) => ({
           title: c.title, rssDescription: c.rssDescription, url: c.url, key: c.key,
-          renderMode: c.renderMode, fetchInterval: c.fetchInterval, favicon: c.favicon,
+          renderMode: c.renderMode, fetchEngine: c.fetchEngine, fallbackToDirect: c.fallbackToDirect,
+          fetchInterval: c.fetchInterval, favicon: c.favicon,
           selector: c.selector, authCredentialId: c.authCredentialId,
         })),
       };
@@ -222,6 +223,16 @@ const formatLastFetchTime = (timeStr?: string): string => {
   return isNaN(date.getTime()) ? "暂无" : date.toLocaleString();
 };
 
+const FETCH_ENGINE_LABELS: Record<FetchEngine, string> = {
+  impit: "直连 impit",
+  auto: "自动",
+  kitesurf: "Kitesurf",
+  cloak: "CloakBrowser",
+  lightpanda: "Lightpanda",
+  cdp: "CDP",
+  browserless: "Browserless",
+};
+
 function WebsiteCard({
   config, isCopied, isRefreshing, isExportMode, isSelected,
   onToggleSelect, onEdit, onDelete, onCopyUrl, onRefresh
@@ -230,6 +241,7 @@ function WebsiteCard({
   isExportMode?: boolean; isSelected?: boolean; onToggleSelect?: (id: number) => void;
   onEdit: () => void; onDelete: (id: number) => void; onCopyUrl: (c: WebsiteRssConfig) => void; onRefresh: (id: number) => void;
 }) {
+  const engineLabel = FETCH_ENGINE_LABELS[config.fetchEngine ?? "auto"] ?? "自动";
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.97 }}
@@ -242,6 +254,9 @@ function WebsiteCard({
         <div className="flex items-center gap-2 mb-1 min-w-0">
           {config.favicon && <img src={config.favicon} className="w-4 h-4 rounded shrink-0" alt="" />}
           <span className="text-sm font-semibold text-tx-primary truncate min-w-0" title={config.title}>{config.title}</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-app-bg border border-app-border text-tx-secondary shrink-0">
+            {engineLabel}
+          </span>
           {config.lastFetchStatus && (
             <span className={cn("inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border shrink-0", config.lastFetchStatus === "success" ? "bg-green-500/10 text-green-500 border-green-500/20" : "bg-red-500/10 text-red-500 border-red-500/20")}>
               <span className={cn("w-1.5 h-1.5 rounded-full", config.lastFetchStatus === "success" ? "bg-green-500" : "bg-red-500")} />

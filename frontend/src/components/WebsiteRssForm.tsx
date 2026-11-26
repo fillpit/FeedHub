@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Save, RefreshCw, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { WebsiteRssConfig, WebsiteRssCreate, WebsiteRssSelector, SelectorField, AuthCredential } from "@/types/feed";
+import { WebsiteRssConfig, WebsiteRssCreate, WebsiteRssSelector, SelectorField, AuthCredential, FetchEngine, FetchEngineInfo } from "@/types/feed";
 import { websiteRssApi, authCredentialApi } from "@/lib/feed-api";
 import SelectorDebugger from "./SelectorDebugger";
 import HeadersEditor from "./HeadersEditor";
@@ -29,6 +29,13 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
   const [key, setKey] = useState(config?.key ?? "");
   const [rssDescription, setRssDescription] = useState(config?.rssDescription ?? "");
   const [fetchInterval, setFetchInterval] = useState(config?.fetchInterval ?? 60);
+  const [fetchEngine, setFetchEngine] = useState<FetchEngine>(
+    config?.fetchEngine ?? (config ? "auto" : "impit")
+  );
+  const [fallbackToDirect, setFallbackToDirect] = useState<boolean>(
+    config?.fallbackToDirect ?? true
+  );
+  const [fetchEngines, setFetchEngines] = useState<FetchEngineInfo[]>([]);
   const [authCredentialId, setAuthCredentialId] = useState<number | undefined>(config?.authCredentialId);
   const [headers, setHeaders] = useState<Record<string, string>>(config?.headers ?? {});
   const [showHeaders, setShowHeaders] = useState<boolean>(() => !!(config?.headers && Object.keys(config.headers).length > 0));
@@ -42,12 +49,22 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
     authCredentialApi.list()
       .then(setCredentials)
       .catch((err) => console.error("加载授权凭证失败", err));
+    websiteRssApi.listFetchEngines()
+      .then(setFetchEngines)
+      .catch(() => {
+        setFetchEngines([
+          { id: "impit", name: "内置直连 (impit)", description: "默认直连", enabled: true, builtin: true },
+          { id: "auto", name: "自动调度 (按集成服务优先级)", description: "按全局集成优先级依次尝试", enabled: true, builtin: true },
+        ]);
+      });
   }, []);
 
   useEffect(() => {
     if (config) {
       setTitle(config.title); setUrl(config.url); setKey(config.key);
       setRssDescription(config.rssDescription ?? ""); setFetchInterval(config.fetchInterval);
+      setFetchEngine(config.fetchEngine ?? "auto");
+      setFallbackToDirect(config.fallbackToDirect ?? true);
       setSelector(config.selector); setAuthCredentialId(config.authCredentialId);
       setHeaders(config.headers ?? {});
       setShowHeaders(!!(config.headers && Object.keys(config.headers).length > 0));
@@ -59,7 +76,7 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
     if (!url.trim()) return;
     setIsFetchingMeta(true);
     try {
-      const res = await websiteRssApi.fetchMeta(url);
+      const res = await websiteRssApi.fetchMeta(url, fetchEngine);
       if (res.success && res.data) {
         if (res.data.title) setTitle(res.data.title);
         if (res.data.description) setRssDescription(res.data.description);
@@ -92,7 +109,9 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
         title,
         url,
         selector,
-        renderMode: "static",
+        renderMode: fetchEngine === "impit" ? "static" : "rendered",
+        fetchEngine,
+        fallbackToDirect,
         fetchInterval,
         rssDescription,
         authCredentialId,
@@ -204,6 +223,60 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
         </div>
       </div>
 
+      {/* 抓取工具配置 */}
+      <div className="space-y-2 p-3 rounded-lg border border-app-border bg-app-bg/50">
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium text-tx-secondary">抓取工具</label>
+          <select
+            value={fetchEngine}
+            onChange={(e) => setFetchEngine(e.target.value as FetchEngine)}
+            className="w-full px-3 py-2 text-sm rounded-lg border border-app-border bg-app-bg text-tx-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+          >
+            {(fetchEngines.length > 0
+              ? fetchEngines
+              : [
+                  { id: "impit" as FetchEngine, name: "内置直连 (impit)", description: "", enabled: true, builtin: true },
+                  { id: "auto" as FetchEngine, name: "自动调度 (按集成服务优先级)", description: "", enabled: true, builtin: true },
+                ]
+            )
+              .filter((engine) => engine.enabled || engine.id === fetchEngine)
+              .map((engine) => (
+                <option key={engine.id} value={engine.id}>
+                  {engine.name}{!engine.enabled ? "（未启用）" : ""}
+                </option>
+              ))}
+          </select>
+          {(() => {
+            const currentEngineInfo = fetchEngines.find((e) => e.id === fetchEngine);
+            if (currentEngineInfo && !currentEngineInfo.enabled) {
+              return (
+                <p className="text-[11px] text-amber-500">
+                  当前绑定的抓取工具「{currentEngineInfo.name}」在集成服务中未启用，请重新启用或切换为其他工具。
+                </p>
+              );
+            }
+            if (currentEngineInfo?.description) {
+              return <p className="text-[11px] text-tx-tertiary">{currentEngineInfo.description}</p>;
+            }
+            return null;
+          })()}
+        </div>
+
+        {fetchEngine !== "impit" && fetchEngine !== "auto" && (
+          <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={fallbackToDirect}
+              onChange={(e) => setFallbackToDirect(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-app-border text-accent-primary focus:ring-accent-primary"
+            />
+            <span className="text-xs text-tx-secondary">
+              指定工具不可用时尝试内置直连 (impit) 兜底（仅兜底解析出有效条目时生效）
+            </span>
+          </label>
+        )}
+      </div>
+
       {/* 自定义请求头（任务专属覆盖） */}
       <div className="space-y-2">
         <div className="flex items-center justify-between">
@@ -297,7 +370,9 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
             initialSelector={selector}
             initialAuthId={authCredentialId}
             initialHeaders={headers}
-            onApply={(newSelector, newAuthId, newHeaders) => {
+            initialFetchEngine={fetchEngine}
+            initialFallbackToDirect={fallbackToDirect}
+            onApply={(newSelector, newAuthId, newHeaders, newFetchEngine, newFallbackToDirect) => {
               setSelector(newSelector);
               setAuthCredentialId(newAuthId);
               if (newHeaders !== undefined) {
@@ -305,6 +380,12 @@ export default function WebsiteRssForm({ config, onClose, onSave }: Props) {
                 if (Object.keys(newHeaders).length > 0) {
                   setShowHeaders(true);
                 }
+              }
+              if (newFetchEngine !== undefined) {
+                setFetchEngine(newFetchEngine);
+              }
+              if (newFallbackToDirect !== undefined) {
+                setFallbackToDirect(newFallbackToDirect);
               }
             }}
             onClose={() => setDebuggerOpen(false)}

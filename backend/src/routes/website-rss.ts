@@ -1,8 +1,8 @@
 import { Hono } from "hono";
 import { getDb } from "../db/schema";
 import { sendNotification } from "../services/notification";
-import type { WebsiteRssConfig, WebsiteRssCreate, WebsiteRssUpdate } from "../types/feed";
-import { scrapeWebsite, buildAuthHeaders } from "../services/html-scraper";
+import type { WebsiteRssConfig, WebsiteRssCreate, WebsiteRssUpdate, FetchEngine } from "../types/feed";
+import { scrapeWebsite, buildAuthHeaders, getAvailableFetchEngines, normalizeFetchEngine } from "../services/html-scraper";
 import { buildRssXml, buildJsonFeed } from "../services/rss-builder";
 import { getCacheService, buildCacheKey } from "../services/cache";
 import { nanoid } from "../utils/nanoid";
@@ -21,6 +21,10 @@ function getCurrentUser(c: import("hono").Context) {
 }
 
 // ─── CRUD ────────────────────────────────────────────────────────────────────
+
+router.get("/fetch-engines", (c) => {
+  return c.json(getAvailableFetchEngines());
+});
 
 router.get("/", (c) => {
   const db = getDb();
@@ -48,15 +52,21 @@ router.post("/", async (c) => {
 
   const db = getDb();
   const key = body.key?.trim() || nanoid(8);
+  const fetchEngine = normalizeFetchEngine(body.fetchEngine, "impit");
+  const fallbackToDirect = body.fallbackToDirect !== false;
+  const renderMode = body.renderMode ?? (fetchEngine === "impit" ? "static" : "rendered");
+
   const stmt = db.prepare(`
     INSERT INTO website_rss_configs
-      (key, title, url, selector, renderMode, authCredentialId, headers, fetchInterval, rssDescription, favicon, userId)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (key, title, url, selector, renderMode, fetchEngine, fallbackToDirect, authCredentialId, headers, fetchInterval, rssDescription, favicon, userId)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const result = stmt.run(
     key, body.title, body.url,
     JSON.stringify(body.selector ?? {}),
-    body.renderMode ?? "static",
+    renderMode,
+    fetchEngine,
+    fallbackToDirect ? 1 : 0,
     body.authCredentialId ?? null,
     body.headers ? JSON.stringify(body.headers) : null,
     body.fetchInterval ?? 60,
@@ -83,11 +93,21 @@ router.put("/:id", async (c) => {
   const updates: string[] = [];
   const params: unknown[] = [];
 
+  const nextFetchEngine = body.fetchEngine !== undefined ? normalizeFetchEngine(body.fetchEngine, "auto") : undefined;
+  const nextRenderMode = body.renderMode !== undefined
+    ? body.renderMode
+    : nextFetchEngine !== undefined
+      ? (nextFetchEngine === "impit" ? "static" : "rendered")
+      : undefined;
+  const nextFallbackToDirect = body.fallbackToDirect !== undefined ? (body.fallbackToDirect ? 1 : 0) : undefined;
+
   const fields = [
     ["title", body.title],
     ["url", body.url],
     ["selector", body.selector !== undefined ? JSON.stringify(body.selector) : undefined],
-    ["renderMode", body.renderMode],
+    ["renderMode", nextRenderMode],
+    ["fetchEngine", nextFetchEngine],
+    ["fallbackToDirect", nextFallbackToDirect],
     ["authCredentialId", body.authCredentialId],
     ["headers", body.headers !== undefined ? (body.headers ? JSON.stringify(body.headers) : null) : undefined],
     ["fetchInterval", body.fetchInterval],
@@ -104,6 +124,9 @@ router.put("/:id", async (c) => {
   params.push(id);
 
   getDb().prepare(`UPDATE website_rss_configs SET ${updates.join(", ")} WHERE id = ?`).run(...params);
+  const cache = await getCacheService();
+  await cache.deletePattern(`website:${existing.key}:*`);
+
   const updated = getDb().prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as WebsiteRssConfig;
   return c.json(deserialize(updated));
 });
@@ -126,11 +149,11 @@ router.delete("/:id", (c) => {
 
 router.post("/fetch-meta", async (c) => {
   try {
-    const { url } = await c.req.json<{ url: string }>();
+    const { url, fetchEngine } = await c.req.json<{ url: string; fetchEngine?: FetchEngine }>();
     if (!url) {
       return c.json({ error: "URL 不能为空" }, 400);
     }
-    const meta = await fetchSiteMeta(url);
+    const meta = await fetchSiteMeta(url, fetchEngine ? normalizeFetchEngine(fetchEngine, "impit") : undefined);
     return c.json({ success: true, data: meta });
   } catch (err) {
     const message = err instanceof Error ? err.message : "获取网站信息失败";
@@ -145,6 +168,8 @@ router.post("/debug-ad-hoc", async (c) => {
       selector: import("../types/feed").WebsiteRssSelector;
       authCredentialId?: number;
       headers?: Record<string, string>;
+      fetchEngine?: FetchEngine;
+      fallbackToDirect?: boolean;
     }>();
     if (!body.url) return c.json({ error: "网站 URL 不能为空" }, 400);
     if (!body.selector) return c.json({ error: "选择器配置不能为空" }, 400);
@@ -160,7 +185,14 @@ router.post("/debug-ad-hoc", async (c) => {
     }
     const finalHeaders = { ...authHeaders, ...(body.headers || {}) };
 
-    const result = await scrapeWebsite({ url: body.url, selector: body.selector, authHeaders: finalHeaders, debug: true });
+    const result = await scrapeWebsite({
+      url: body.url,
+      selector: body.selector,
+      authHeaders: finalHeaders,
+      debug: true,
+      fetchEngine: body.fetchEngine ? normalizeFetchEngine(body.fetchEngine, "auto") : undefined,
+      fallbackToDirect: body.fallbackToDirect,
+    });
     return c.json({ ...result, success: !result.error, url: body.url, selectorType: body.selector.selectorType });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "调试出错" }, 500);
@@ -172,7 +204,14 @@ router.post("/:id/debug", async (c) => {
   if (!row) return c.json({ error: "配置不存在" }, 404);
 
   const authHeaders = await resolveAuthHeaders(row);
-  const result = await scrapeWebsite({ url: row.url, selector: row.selector, authHeaders, debug: true });
+  const result = await scrapeWebsite({
+    url: row.url,
+    selector: row.selector,
+    authHeaders,
+    debug: true,
+    fetchEngine: row.fetchEngine,
+    fallbackToDirect: row.fallbackToDirect,
+  });
   return c.json({ ...result, success: !result.error, url: row.url, selectorType: row.selector.selectorType });
 });
 
@@ -184,7 +223,13 @@ router.post("/:id/refresh", async (c) => {
   if (!row) return c.json({ error: "配置不存在" }, 404);
 
   const authHeaders = await resolveAuthHeaders(row);
-  const { items, error } = await scrapeWebsite({ url: row.url, selector: row.selector, authHeaders });
+  const { items, error } = await scrapeWebsite({
+    url: row.url,
+    selector: row.selector,
+    authHeaders,
+    fetchEngine: row.fetchEngine,
+    fallbackToDirect: row.fallbackToDirect,
+  });
 
   const numId = Number(id);
   if (error) {
@@ -216,9 +261,12 @@ function deserialize(row: WebsiteRssConfig): WebsiteRssConfig {
       headers = typeof row.headers === "string" ? JSON.parse(row.headers) : row.headers;
     } catch {}
   }
+  const rawFallback = (row as unknown as { fallbackToDirect?: unknown }).fallbackToDirect;
   return {
     ...row,
     selector: typeof row.selector === "string" ? JSON.parse(row.selector) : row.selector,
+    fetchEngine: normalizeFetchEngine(row.fetchEngine, "auto"),
+    fallbackToDirect: rawFallback === undefined || rawFallback === null ? true : Number(rawFallback) !== 0,
     headers,
   };
 }
@@ -289,7 +337,13 @@ export async function handleWebsiteFeed(c: import("hono").Context): Promise<Resp
   if (cached) return new Response(cached, { headers: contentTypeHeader(type) });
 
   const authHeaders = await resolveAuthHeaders(config);
-  const { items, error } = await scrapeWebsite({ url: config.url, selector: config.selector, authHeaders });
+  const { items, error } = await scrapeWebsite({
+    url: config.url,
+    selector: config.selector,
+    authHeaders,
+    fetchEngine: config.fetchEngine,
+    fallbackToDirect: config.fallbackToDirect,
+  });
 
   if (error) {
     updateFetchStatus({ id: config.id, status: "failure", error });

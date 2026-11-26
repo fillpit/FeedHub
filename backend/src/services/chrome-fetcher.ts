@@ -98,6 +98,7 @@ export class ChromeFetcher {
       let targetId: string | null = null;
       let sessionId: string | null = null;
       let isNewTarget = false;
+      let mainDocStatus: number | null = null;
       const pendingRequests = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
 
       const sendCmd = (method: string, params: Record<string, unknown> = {}, customSessionId?: string) => {
@@ -182,8 +183,11 @@ export class ChromeFetcher {
           const attachRes = await sendCmd("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
           sessionId = attachRes.sessionId;
 
-          // 3. 在会话中启用 Page 并导航
+          // 3. 在会话中启用 Page / Network 并导航
           await sendCmd("Page.enable");
+          try {
+            await sendCmd("Network.enable");
+          } catch {}
           
           let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
           if (headers) {
@@ -201,7 +205,6 @@ export class ChromeFetcher {
 
           if (headers && Object.keys(headers).length > 0) {
             try {
-              await sendCmd("Network.enable");
               await sendCmd("Network.setExtraHTTPHeaders", { headers });
             } catch {}
           }
@@ -224,7 +227,13 @@ export class ChromeFetcher {
 
       ws.onmessage = async (event: { data: { toString(): string } }) => {
         try {
-          const data = JSON.parse(event.data.toString()) as { id?: number; error?: { message?: string }; result?: unknown; method?: string; params?: { sessionId?: string } };
+          const data = JSON.parse(event.data.toString()) as {
+            id?: number;
+            error?: { message?: string };
+            result?: unknown;
+            method?: string;
+            params?: { sessionId?: string; type?: string; response?: { status?: number } };
+          };
 
           // 匹配请求回调
           if (data.id && pendingRequests.has(data.id)) {
@@ -240,6 +249,15 @@ export class ChromeFetcher {
             return;
           }
 
+          if (
+            data.method === "Network.responseReceived" &&
+            (!data.params?.sessionId || data.params.sessionId === sessionId) &&
+            data.params?.type === "Document" &&
+            typeof data.params?.response?.status === "number"
+          ) {
+            mainDocStatus = data.params.response.status;
+          }
+
           // 当页面彻底完成首屏加载时
           if (data.method === "Page.loadEventFired" || (data.params && data.params.sessionId && data.method === "Page.loadEventFired")) {
             // 额外等待 2.5 秒，以便单页应用（SPA）、异步 Ajax 以及 JS 彻底渲染完毕
@@ -252,12 +270,16 @@ export class ChromeFetcher {
             }) as { result?: { value?: string } };
 
             const html = evalResult?.result?.value;
-            if (html) {
-              resolve(html);
-              cleanup();
-            } else {
+            if (!html) {
               cleanup(new Error("未能从标签页中提取到页面 HTML 内容"));
+              return;
             }
+            if (mainDocStatus !== null && mainDocStatus >= 400) {
+              cleanup(new Error(`目标页面返回 HTTP ${mainDocStatus}`));
+              return;
+            }
+            resolve(html);
+            cleanup();
           }
         } catch (err) {
           cleanup(err as Error);

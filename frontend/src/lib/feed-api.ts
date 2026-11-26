@@ -2,7 +2,7 @@ import type {
   DynamicRoute, DynamicRouteCreate, DynamicRouteUpdate,
   WebsiteRssConfig, WebsiteRssCreate, WebsiteRssUpdate,
   AuthCredential, AuthCredentialCreate, AuthCredentialUpdate,
-  ScriptResult, ScrapeResult, ScriptFile,
+  ScriptResult, ScrapeResult, ScriptFile, FetchEngine, FetchEngineInfo,
 } from "@/types/feed";
 
 function getToken(): string | null {
@@ -86,16 +86,24 @@ export const websiteRssApi = {
   create: (data: WebsiteRssCreate) => req<WebsiteRssConfig>("/website-rss", { method: "POST", body: json(data) }),
   update: (id: number, data: WebsiteRssUpdate) => req<WebsiteRssConfig>(`/website-rss/${id}`, { method: "PUT", body: json(data) }),
   delete: (id: number) => req<{ success: boolean }>(`/website-rss/${id}`, { method: "DELETE" }),
+  listFetchEngines: () => req<FetchEngineInfo[]>("/website-rss/fetch-engines"),
 
   // 调试
   debug: (id: number) => req<ScrapeResult>(`/website-rss/${id}/debug`, { method: "POST" }),
-  debugAdHoc: (data: { url: string; selector: import("@/types/feed").WebsiteRssSelector; authCredentialId?: number; headers?: Record<string, string> }) =>
+  debugAdHoc: (data: {
+    url: string;
+    selector: import("@/types/feed").WebsiteRssSelector;
+    authCredentialId?: number;
+    headers?: Record<string, string>;
+    fetchEngine?: FetchEngine;
+    fallbackToDirect?: boolean;
+  }) =>
     req<ScrapeResult>("/website-rss/debug-ad-hoc", { method: "POST", body: json(data) }),
   refresh: (id: number) => req<{ success: boolean; itemCount?: number; error?: string }>(`/website-rss/${id}/refresh`, { method: "POST" }),
-  fetchMeta: (url: string) =>
+  fetchMeta: (url: string, fetchEngine?: FetchEngine) =>
     req<{ success: boolean; data: { title: string; description: string; favicon: string } }>("/website-rss/fetch-meta", {
       method: "POST",
-      body: json({ url }),
+      body: json({ url, ...(fetchEngine ? { fetchEngine } : {}) }),
     }),
 };
 
