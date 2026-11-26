@@ -5,6 +5,7 @@ import { getDb } from "../db/schema";
 import { ApiUser } from "./api-token";
 import { fetchSiteMeta } from "./site-meta";
 import { scrapeWebsite, fetchHtml, buildAuthHeaders } from "./html-scraper";
+import { getCacheService } from "./cache";
 import { npmManager } from "./npm-manager";
 import { nanoid } from "../utils/nanoid";
 import { clearRouteCache, resolveRouteAuth, deserializeRoute } from "../routes/dynamic-routes";
@@ -35,6 +36,77 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   });
 
   const isAdmin = user.role === "admin";
+
+  const jsonTextResult = (payload: unknown) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+  });
+
+  const parseWebsiteSelector = (raw: unknown): WebsiteRssSelector => {
+    const fallback: WebsiteRssSelector = {
+      selectorType: "css",
+      container: "",
+      title: { selector: "", extractType: "text" },
+      content: { selector: "", extractType: "text" },
+    };
+    try {
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!parsed || typeof parsed !== "object") return fallback;
+      const obj = parsed as Partial<WebsiteRssSelector>;
+      return {
+        ...obj,
+        selectorType: obj.selectorType === "xpath" ? "xpath" : "css",
+        container: typeof obj.container === "string" ? obj.container : "",
+        title: obj.title && typeof obj.title === "object" ? obj.title : fallback.title,
+        content: obj.content && typeof obj.content === "object" ? obj.content : fallback.content,
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  const parseWebsiteHeaders = (raw: unknown): Record<string, string> => {
+    if (!raw) return {};
+    try {
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const result: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (k && typeof v === "string") {
+          result[k] = v;
+        }
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  };
+
+  const resolveWebsiteAuthHeaders = (
+    authCredentialId?: number | null,
+    customHeaders?: Record<string, string>
+  ): Record<string, string> => {
+    let authHeaders: Record<string, string> = {};
+    if (authCredentialId) {
+      const db = getDb();
+      const cred = db
+        .prepare("SELECT authType, credential FROM auth_credentials WHERE id = ?")
+        .get(authCredentialId) as { authType: string; credential: string } | undefined;
+      if (cred) {
+        try {
+          const credential = (
+            typeof cred.credential === "string" ? JSON.parse(cred.credential) : cred.credential
+          ) as Record<string, string>;
+          authHeaders = buildAuthHeaders(credential, cred.authType);
+        } catch {
+          authHeaders = {};
+        }
+      }
+    }
+    return { ...authHeaders, ...(customHeaders ?? {}) };
+  };
+
+  const hasWebsiteFeedAccess = (row: { userId?: string | null }): boolean =>
+    isAdmin || !row.userId || row.userId === user.id;
 
   // ─── 1. 列出已有订阅源 ───────────────────────────────────────────────────
   server.tool(
@@ -160,12 +232,13 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
     }
   );
 
-  // ─── 3. 试跑/调试 CSS 选择器（闭环验证） ───────────────────────────────────
+  // ─── 3. 试跑/调试 CSS/XPath 选择器（闭环验证） ───────────────────────────────
   server.tool(
     "feedhub_preview_selector",
-    "在服务端真实试跑 CSS 选择器，返回解析抓取出的条目结果及耗时。请在创建订阅前调用此工具验证选择器是否准确有效！",
+    "在服务端真实试跑 CSS 或 XPath 选择器，返回解析抓取出的条目结果、容器命中数及调试日志。请在创建或更新订阅前调用此工具验证选择器是否准确有效！",
     {
       url: z.string().url().describe("目标网页 URL"),
+      selectorType: z.enum(["css", "xpath"]).optional().describe("选择器类型，默认 css"),
       container: z.string().describe("单条文章/新闻列表项容器选择器，如 article 或 div.post-item"),
       titleSelector: z.string().describe("标题选择器，如 h2 或 a.title"),
       linkSelector: z.string().optional().describe("链接选择器，如 a 或 h2 a（默认同 titleSelector）"),
@@ -176,6 +249,7 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
     },
     async ({
       url,
+      selectorType,
       container,
       titleSelector,
       linkSelector,
@@ -186,7 +260,7 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
     }) => {
       try {
         const selector: WebsiteRssSelector = {
-          selectorType: "css",
+          selectorType: selectorType ?? "css",
           container,
           title: { selector: titleSelector, extractType: "text" },
           link: { selector: linkSelector || titleSelector, extractType: "attr", attrName: "href" },
@@ -195,48 +269,24 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
           author: authorSelector ? { selector: authorSelector, extractType: "text" } : undefined,
         };
 
-        let authHeaders: Record<string, string> = {};
-        if (authCredentialId) {
-          const db = getDb();
-          const cred = db.prepare("SELECT authType, credential FROM auth_credentials WHERE id = ?").get(authCredentialId) as { authType: string; credential: string } | undefined;
-          if (cred) {
-            const credential = typeof cred.credential === "string" ? JSON.parse(cred.credential) : cred.credential;
-            authHeaders = await buildAuthHeaders(credential, cred.authType);
-          }
-        }
-
+        const authHeaders = resolveWebsiteAuthHeaders(authCredentialId);
         const result = await scrapeWebsite({ url, selector, authHeaders, debug: true });
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: !result.error,
-                  error: result.error,
-                  executionTimeMs: result.executionTime,
-                  matchedItemsCount: result.items.length,
-                  previewTopItems: result.items.slice(0, 5), // 展示前 5 条预览
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        return jsonTextResult({
+          success: !result.error,
+          error: result.error,
+          executionTimeMs: result.executionTime,
+          matchedContainerCount: result.debug?.containerCount ?? 0,
+          matchedItemsCount: result.items.length,
+          previewTopItems: result.items.slice(0, 5), // 展示前 5 条预览
+          logs: (result.debug?.logs ?? []).slice(0, 30),
+          ...(result.items.length === 0 ? { sampleItemDebug: result.debug?.items.slice(0, 3) ?? [] } : {}),
+        });
       } catch (err) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                success: false,
-                error: err instanceof Error ? err.message : "调试出错",
-              }),
-            },
-          ],
-        };
+        return jsonTextResult({
+          success: false,
+          error: err instanceof Error ? err.message : "调试出错",
+        });
       }
     }
   );
@@ -327,27 +377,46 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   // ─── 5. 更新已有订阅源 ───────────────────────────────────────────────────
   server.tool(
     "feedhub_update_feed",
-    "更新已有订阅源的配置（例如网页改版时调整选择器），受用户权限保护。",
+    "更新已有订阅源的配置（例如网页改版时调整选择器、清除失效字段或修改凭据），更新后会自动清除该订阅源缓存，受用户权限保护。",
     {
       id: z.number().describe("订阅源 ID"),
       title: z.string().optional().describe("新的标题"),
       url: z.string().url().optional().describe("新的目标 URL"),
+      selectorType: z.enum(["css", "xpath"]).optional().describe("选择器类型（css 或 xpath）"),
       container: z.string().optional().describe("新的列表项容器选择器"),
       titleSelector: z.string().optional().describe("新的标题选择器"),
-      linkSelector: z.string().optional().describe("新的链接选择器"),
+      linkSelector: z.string().nullable().optional().describe("新的链接选择器，传 null 或空字符串表示清除"),
       contentSelector: z.string().optional().describe("新的正文选择器"),
+      authorSelector: z.string().nullable().optional().describe("新的作者选择器，传 null 或空字符串表示清除"),
+      dateSelector: z.string().nullable().optional().describe("新的发布时间选择器，传 null 或空字符串表示清除"),
       fetchInterval: z.number().optional().describe("新的抓取间隔分钟数"),
+      authCredentialId: z.number().nullable().optional().describe("关联的授权凭据 ID，传 null 表示解除关联"),
+      rssDescription: z.string().optional().describe("新的订阅源描述"),
     },
-    async ({ id, title, url, container, titleSelector, linkSelector, contentSelector, fetchInterval }) => {
+    async ({
+      id,
+      title,
+      url,
+      selectorType,
+      container,
+      titleSelector,
+      linkSelector,
+      contentSelector,
+      authorSelector,
+      dateSelector,
+      fetchInterval,
+      authCredentialId,
+      rssDescription,
+    }) => {
       const db = getDb();
       const existing = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as WebsiteRssConfig | undefined;
       if (!existing) {
-        return { content: [{ type: "text", text: JSON.stringify({ error: "订阅源不存在" }) }] };
+        return jsonTextResult({ success: false, error: "订阅源不存在" });
       }
 
       // 权限检查：非管理员无法修改他人订阅
-      if (!isAdmin && existing.userId && existing.userId !== user.id) {
-        return { content: [{ type: "text", text: JSON.stringify({ error: "无权修改该订阅源（归属于其他用户）" }) }] };
+      if (!hasWebsiteFeedAccess(existing)) {
+        return jsonTextResult({ success: false, error: "无权修改该订阅源（归属于其他用户）" });
       }
 
       const updates: string[] = [];
@@ -356,21 +425,51 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       if (title !== undefined) { updates.push("title = ?"); params.push(title); }
       if (url !== undefined) { updates.push("url = ?"); params.push(url); }
       if (fetchInterval !== undefined) { updates.push("fetchInterval = ?"); params.push(fetchInterval); }
+      if (authCredentialId !== undefined) { updates.push("authCredentialId = ?"); params.push(authCredentialId); }
+      if (rssDescription !== undefined) { updates.push("rssDescription = ?"); params.push(rssDescription); }
 
-      // 如果有选择器修改
-      if (container !== undefined || titleSelector !== undefined || linkSelector !== undefined || contentSelector !== undefined) {
-        const curSelector: WebsiteRssSelector = typeof existing.selector === "string" ? JSON.parse(existing.selector) : existing.selector;
+      const hasSelectorChange =
+        selectorType !== undefined ||
+        container !== undefined ||
+        titleSelector !== undefined ||
+        linkSelector !== undefined ||
+        contentSelector !== undefined ||
+        authorSelector !== undefined ||
+        dateSelector !== undefined;
+
+      let updatedSelector: WebsiteRssSelector | undefined;
+      if (hasSelectorChange) {
+        const curSelector = parseWebsiteSelector(existing.selector);
+        if (selectorType !== undefined) curSelector.selectorType = selectorType;
         if (container !== undefined) curSelector.container = container;
         if (titleSelector !== undefined) curSelector.title = { selector: titleSelector, extractType: "text" };
-        if (linkSelector !== undefined) curSelector.link = { selector: linkSelector, extractType: "attr", attrName: "href" };
         if (contentSelector !== undefined) curSelector.content = { selector: contentSelector, extractType: "text" };
 
+        const applyOptionalField = (
+          key: "link" | "author" | "date",
+          val: string | null | undefined,
+          fieldFactory: (sel: string) => WebsiteRssSelector["title"]
+        ) => {
+          if (val === undefined) return;
+          const trimmed = val?.trim() ?? "";
+          if (!trimmed) {
+            delete curSelector[key];
+          } else {
+            curSelector[key] = fieldFactory(trimmed);
+          }
+        };
+
+        applyOptionalField("link", linkSelector, (sel) => ({ selector: sel, extractType: "attr", attrName: "href" }));
+        applyOptionalField("author", authorSelector, (sel) => ({ selector: sel, extractType: "text" }));
+        applyOptionalField("date", dateSelector, (sel) => ({ selector: sel, extractType: "text" }));
+
+        updatedSelector = curSelector;
         updates.push("selector = ?");
         params.push(JSON.stringify(curSelector));
       }
 
       if (updates.length === 0) {
-        return { content: [{ type: "text", text: JSON.stringify({ message: "未提供任何更新内容" }) }] };
+        return jsonTextResult({ success: false, message: "未提供任何更新内容" });
       }
 
       updates.push("updatedAt = datetime('now')");
@@ -378,39 +477,161 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
 
       db.prepare(`UPDATE website_rss_configs SET ${updates.join(", ")} WHERE id = ?`).run(...params);
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({ success: true, message: "订阅源更新成功", id }),
-          },
-        ],
-      };
+      const cache = await getCacheService();
+      await cache.deletePattern(`website:${existing.key}:*`);
+
+      return jsonTextResult({
+        success: true,
+        message: "订阅源更新成功并已清除缓存",
+        id,
+        selector: updatedSelector ?? parseWebsiteSelector(existing.selector),
+        cacheCleared: true,
+      });
     }
   );
 
-  // ─── 6. 获取订阅源运行状态与日志 ──────────────────────────────────────────
+  // ─── 6. 获取订阅源运行状态、当前选择器与最近抓取摘要 ──────────────────────────
   server.tool(
     "feedhub_get_feed_status",
-    "查询某个订阅源的抓取状态、最后执行时间与错误详情。",
+    "查询某个订阅源的抓取状态、当前保存的 CSS/XPath 选择器配置、上次抓到的条目数与错误详情。",
     {
       id: z.number().describe("订阅源 ID"),
     },
     async ({ id }) => {
       const db = getDb();
       const row = db.prepare(`
-        SELECT id, key, title, url, lastFetchStatus, lastFetchError, lastFetchTime, fetchInterval, updatedAt
+        SELECT id, key, title, url, selector, renderMode, authCredentialId, headers, lastContent,
+               lastFetchStatus, lastFetchError, lastFetchTime, fetchInterval, rssDescription, userId, createdAt, updatedAt
         FROM website_rss_configs
         WHERE id = ?
-      `).get(id) as Record<string, unknown> | undefined;
+      `).get(id) as (Omit<WebsiteRssConfig, "selector" | "headers"> & {
+        selector: string;
+        headers: string | null;
+        lastContent: string | null;
+      }) | undefined;
 
       if (!row) {
-        return { content: [{ type: "text", text: JSON.stringify({ error: "订阅源不存在" }) }] };
+        return jsonTextResult({ success: false, error: "订阅源不存在" });
       }
 
-      return {
-        content: [{ type: "text", text: JSON.stringify(row, null, 2) }],
-      };
+      if (!hasWebsiteFeedAccess(row)) {
+        return jsonTextResult({ success: false, error: "无权查看该订阅源（归属于其他用户）" });
+      }
+
+      let lastItemCount: number | null = null;
+      let lastPreviewItems: Array<{ title?: string; link?: string; pubDate?: string }> = [];
+      if (row.lastContent) {
+        try {
+          const parsed = JSON.parse(row.lastContent) as {
+            items?: Array<{ title?: string; link?: string; pubDate?: string }>;
+          };
+          if (Array.isArray(parsed.items)) {
+            lastItemCount = parsed.items.length;
+            lastPreviewItems = parsed.items.slice(0, 3).map((item) => ({
+              title: item.title,
+              link: item.link,
+              pubDate: item.pubDate,
+            }));
+          }
+        } catch {
+          // 忽略非 JSON 历史内容
+        }
+      }
+
+      const customHeaderKeys = Object.keys(parseWebsiteHeaders(row.headers));
+
+      return jsonTextResult({
+        id: row.id,
+        key: row.key,
+        title: row.title,
+        url: row.url,
+        renderMode: row.renderMode,
+        authCredentialId: row.authCredentialId,
+        customHeaderKeys,
+        selector: parseWebsiteSelector(row.selector),
+        rssDescription: row.rssDescription,
+        lastFetchStatus: row.lastFetchStatus,
+        lastFetchError: row.lastFetchError,
+        lastFetchTime: row.lastFetchTime,
+        lastItemCount,
+        lastPreviewItems,
+        fetchInterval: row.fetchInterval,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        subUrl: `/api/website/sub/${row.key}`,
+        jsonFeedUrl: `/api/website/sub/${row.key}?type=json`,
+      });
+    }
+  );
+
+  // ─── 6.5 真实调试/刷新指定订阅源 ────────────────────────────────────────────
+  server.tool(
+    "feedhub_debug_feed",
+    "使用订阅源当前保存的 URL、选择器、鉴权凭据和自定义 Header 在服务端真实抓取一次，返回容器命中数、条目预览与字段级调试详情；可选立即写回数据库并清除缓存。",
+    {
+      id: z.number().describe("订阅源 ID"),
+      refresh: z.boolean().optional().describe("是否将本次抓取结果写回数据库并清除缓存（相当于手动刷新），默认 false"),
+    },
+    async ({ id, refresh = false }) => {
+      const db = getDb();
+      const row = db.prepare("SELECT * FROM website_rss_configs WHERE id = ?").get(id) as (Omit<WebsiteRssConfig, "selector" | "headers"> & {
+        selector: string;
+        headers: string | null;
+      }) | undefined;
+
+      if (!row) {
+        return jsonTextResult({ success: false, error: "订阅源不存在" });
+      }
+
+      if (!hasWebsiteFeedAccess(row)) {
+        return jsonTextResult({ success: false, error: "无权调试该订阅源（归属于其他用户）" });
+      }
+
+      const selector = parseWebsiteSelector(row.selector);
+      const customHeaders = parseWebsiteHeaders(row.headers);
+      const authHeaders = resolveWebsiteAuthHeaders(row.authCredentialId, customHeaders);
+
+      const result = await scrapeWebsite({ url: row.url, selector, authHeaders, debug: true });
+
+      if (refresh) {
+        const now = new Date().toISOString();
+        if (result.error) {
+          db.prepare(
+            "UPDATE website_rss_configs SET lastFetchStatus = ?, lastFetchError = ?, lastFetchTime = ?, updatedAt = ? WHERE id = ?"
+          ).run("failure", result.error, now, now, id);
+        } else {
+          const feedData = {
+            title: row.title,
+            description: row.rssDescription ?? undefined,
+            link: row.url,
+            items: result.items,
+          };
+          db.prepare(
+            "UPDATE website_rss_configs SET lastContent = ?, lastFetchStatus = ?, lastFetchError = NULL, lastFetchTime = ?, updatedAt = ? WHERE id = ?"
+          ).run(JSON.stringify(feedData), "success", now, now, id);
+
+          const cache = await getCacheService();
+          await cache.deletePattern(`website:${row.key}:*`);
+        }
+      }
+
+      return jsonTextResult({
+        success: !result.error,
+        id: row.id,
+        key: row.key,
+        title: row.title,
+        url: row.url,
+        refreshed: Boolean(refresh),
+        error: result.error,
+        executionTimeMs: result.executionTime,
+        selector,
+        htmlLength: result.debug?.htmlLength ?? 0,
+        matchedContainerCount: result.debug?.containerCount ?? 0,
+        matchedItemsCount: result.items.length,
+        previewTopItems: result.items.slice(0, 5),
+        sampleItemDebug: result.debug?.items.slice(0, 3) ?? [],
+        logs: (result.debug?.logs ?? []).slice(0, 30),
+      });
     }
   );
 
@@ -526,10 +747,6 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   );
 
   // ─── 动态路由管控辅助函数与守卫 ───────────────────────────────────────────────
-  const jsonTextResult = (payload: unknown) => ({
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
-  });
-
   const checkDynamicRouteMcpAccess = ():
     | { allowed: true }
     | { allowed: false; response: { content: Array<{ type: "text"; text: string }> } } => {
