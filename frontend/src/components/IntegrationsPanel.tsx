@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Chrome, Globe, HelpCircle, Terminal, Cpu, Database, EyeOff, Zap, Cloud } from "lucide-react";
+import { Chrome, Globe, HelpCircle, Terminal, Cpu, Database, EyeOff, Zap, Cloud, ShieldCheck } from "lucide-react";
 import { api } from "@/lib/api";
 import { IntegrationCard, CopyButton } from "./IntegrationCard";
 import { ChromeDebuggingConfig } from "./ChromeDebuggingConfig";
@@ -8,11 +8,58 @@ import { RedisConfig } from "./RedisConfig";
 import { CloakBrowserConfig } from "./CloakBrowserConfig";
 import { LightpandaConfig } from "./LightpandaConfig";
 import { KitesurfConfig } from "./KitesurfConfig";
+import { FlareSolverrConfig } from "./FlareSolverrConfig";
 
 const CHROME_CMD = "/Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome --remote-debugging-port=9222";
 const CLOAK_DOCKER_CMD = "docker run -d -p 9122:9122 --name cloak-browser --restart always cloakbrowser/browser:latest --remote-debugging-port=9122 --remote-debugging-address=0.0.0.0";
 const LIGHTPANDA_DOCKER_CMD = "docker run -d --name lightpanda -p 9222:9222 lightpanda/browser:latest";
 const DOCKER_CMD = "docker run -d -p 3000:3000 --restart always -e \"MAX_CONCURRENT_SESSIONS=10\" -e \"TOKEN=your_secure_token\" browserless/chrome";
+const FLARESOLVERR_DOCKER_CMD = "docker run -d --name flaresolverr -p 127.0.0.1:8191:8191 -e LOG_LEVEL=info --restart unless-stopped ghcr.io/flaresolverr/flaresolverr:latest";
+
+/**
+ * FlareSolverr instruction node
+ */
+const FlareSolverrInstructions: React.FC = () => (
+  <div className="space-y-3">
+    <div className="flex items-center justify-between">
+      <span className="text-xs font-bold text-tx-primary flex items-center gap-1.5">
+        <ShieldCheck className="w-3.5 h-3.5 text-orange-500 dark:text-orange-400" />
+        FlareSolverr 求解网关说明
+      </span>
+      <CopyButton text={FLARESOLVERR_DOCKER_CMD} tooltip="复制 Docker 指令" />
+    </div>
+    <p className="text-[11px] text-tx-secondary leading-relaxed">
+      FlareSolverr 是一个内置真实 Chrome 的代理服务，进入页面后自动等待并完成 Cloudflare 5 秒盾 / Turnstile、DDoS-GUARD 与 Anubis 工作量证明，
+      再将验证后的页面源码返回给抓取引擎。启用后不会加入全局“自动调度”，仅对在网页监控中单独指定“FlareSolverr”抓取工具的任务直接生效。
+    </p>
+    <div className="p-3.5 bg-app-bg border border-app-border rounded-xl space-y-2 text-[11px] text-tx-primary leading-normal">
+      <div>
+        <strong>部署与配置：</strong>
+      </div>
+      <ol className="list-decimal list-inside space-y-1 text-tx-secondary">
+        <li>使用 Docker 启动 FlareSolverr 服务，默认监听本地 8191 端口：</li>
+        <li className="list-none">
+          <code className="block mt-1 bg-app-hover px-2 py-1.5 rounded font-mono text-[10px] whitespace-pre-wrap break-all">
+            {FLARESOLVERR_DOCKER_CMD}
+          </code>
+        </li>
+        <li>
+          在“服务端点”中填入地址（例如{" "}
+          <code className="bg-app-hover px-1.5 py-0.5 rounded font-mono text-[10px]">
+            http://127.0.0.1:8191
+          </code>
+          ），点击“物理连接测试”确认可用后保存并开启。
+        </li>
+        <li>
+          在网页监控表单或在线调试器的“抓取工具”下拉框中选择 <code className="bg-app-hover px-1.5 py-0.5 rounded font-mono text-[10px]">FlareSolverr</code> 即可。
+        </li>
+      </ol>
+    </div>
+    <p className="text-[11px] text-tx-tertiary leading-relaxed">
+      提示：单实例求解默认串行排队（并发为 1），可通过环境变量 <code className="bg-app-hover px-1 rounded font-mono text-[10px]">FLARESOLVERR_CONCURRENCY</code> 调整；遇到验证耗时较长的站点，可在上方调高求解超时或设置 <code className="bg-app-hover px-1 rounded font-mono text-[10px]">FLARESOLVERR_TIMEOUT_MS</code>（默认 60000 毫秒）。
+    </p>
+  </div>
+);
 
 /**
  * Kitesurf instruction node
@@ -158,6 +205,7 @@ export default function IntegrationsPanel() {
   const [activeStates, setActiveStates] = useState<Record<string, boolean>>({
     redis: false,
     greader: true,
+    flaresolverr: false,
     cloak: false,
     kitesurf: false,
     lightpanda: false,
@@ -171,6 +219,7 @@ export default function IntegrationsPanel() {
         setActiveStates({
           redis: data.redis_enabled === "1",
           greader: true,
+          flaresolverr: data.flaresolverr_enabled === "1",
           cloak: data.cloak_enabled === "1",
           kitesurf: data.kitesurf_enabled === "1",
           lightpanda: data.lightpanda_enabled === "1",
@@ -209,6 +258,16 @@ export default function IntegrationsPanel() {
               </p>
             </div>
           }
+        />
+
+        <IntegrationCard
+          icon={<ShieldCheck className="w-4 h-4 text-orange-500" />}
+          title="FlareSolverr 人机验证求解网关"
+          description="专治网页监控被 Cloudflare 5 秒盾 / Turnstile、DDoS-GUARD、Anubis 拦截的场景。通过真实浏览器自动完成质询并回传源码，仅对单独指定的任务生效。"
+          badgeText={activeStates.flaresolverr ? "已开启" : "未开启"}
+          isActive={activeStates.flaresolverr}
+          content={<FlareSolverrConfig onStateChange={fetchActiveStatus} />}
+          instructions={<FlareSolverrInstructions />}
         />
 
         <IntegrationCard

@@ -108,7 +108,7 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
   const hasWebsiteFeedAccess = (row: { userId?: string | null }): boolean =>
     isAdmin || !row.userId || row.userId === user.id;
 
-  const fetchEngineSchema = z.enum(["impit", "auto", "kitesurf", "cloak", "lightpanda", "cdp", "browserless"]);
+  const fetchEngineSchema = z.enum(["impit", "auto", "kitesurf", "cloak", "lightpanda", "cdp", "browserless", "flaresolverr"]);
 
   // ─── 1. 列出已有订阅源 ───────────────────────────────────────────────────
   server.tool(
@@ -395,7 +395,7 @@ export function createFeedHubMcpServer(user: ApiUser): McpServer {
       fetchInterval: z.number().optional().describe("新的抓取间隔分钟数"),
       authCredentialId: z.number().nullable().optional().describe("关联的授权凭据 ID，传 null 表示解除关联"),
       rssDescription: z.string().optional().describe("新的订阅源描述"),
-      fetchEngine: fetchEngineSchema.optional().describe("新的抓取工具（impit/auto/kitesurf/cloak/lightpanda/cdp/browserless）"),
+      fetchEngine: fetchEngineSchema.optional().describe("新的抓取工具（impit/auto/kitesurf/cloak/lightpanda/cdp/browserless/flaresolverr）"),
       fallbackToDirect: z.boolean().optional().describe("指定工具不可用时是否尝试内置直连 impit 兜底"),
     },
     async ({

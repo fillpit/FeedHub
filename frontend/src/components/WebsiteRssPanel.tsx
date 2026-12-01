@@ -231,6 +231,7 @@ const FETCH_ENGINE_LABELS: Record<FetchEngine, string> = {
   lightpanda: "Lightpanda",
   cdp: "CDP",
   browserless: "Browserless",
+  flaresolverr: "FlareSolverr",
 };
 
 function WebsiteCard({

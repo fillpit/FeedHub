@@ -5,6 +5,7 @@ import { getDb } from "../db/schema";
 import { ChromeFetcher } from "./chrome-fetcher";
 import { BrowserlessFetcher } from "./browserless-fetcher";
 import { KitesurfFetcher } from "./kitesurf-fetcher";
+import { FlareSolverrFetcher } from "./flaresolverr-fetcher";
 import { resolveRelativeUrl } from "../utils/url";
 
 /**
@@ -19,6 +20,7 @@ export const VALID_FETCH_ENGINES: readonly FetchEngine[] = [
   "lightpanda",
   "cdp",
   "browserless",
+  "flaresolverr",
 ];
 
 export function normalizeFetchEngine(value: unknown, fallback: FetchEngine = "auto"): FetchEngine {
@@ -59,7 +61,7 @@ const addLog = (logs: string[], msg: string) => {
 function loadFetcherSettings(): Record<string, string> {
   const db = getDb();
   const rows = db.prepare(
-    "SELECT key, value FROM system_settings WHERE key IN ('cloak_enabled', 'cloak_url', 'kitesurf_enabled', 'kitesurf_url', 'kitesurf_token', 'cdp_enabled', 'cdp_url', 'browserless_enabled', 'browserless_url', 'browserless_token', 'lightpanda_enabled', 'lightpanda_url')"
+    "SELECT key, value FROM system_settings WHERE key IN ('cloak_enabled', 'cloak_url', 'kitesurf_enabled', 'kitesurf_url', 'kitesurf_token', 'cdp_enabled', 'cdp_url', 'browserless_enabled', 'browserless_url', 'browserless_token', 'lightpanda_enabled', 'lightpanda_url', 'flaresolverr_enabled', 'flaresolverr_url', 'flaresolverr_timeout_ms')"
   ).all() as { key: string; value: string }[];
 
   const settings: Record<string, string> = {};
@@ -69,8 +71,32 @@ function loadFetcherSettings(): Record<string, string> {
   return settings;
 }
 
+function parsePositiveInt(raw: string | undefined): number | null {
+  const parsed = parseInt(raw || "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function resolveFlareSolverrSettings(settings: Record<string, string>): {
+  enabled: boolean;
+  url: string;
+  timeoutMs: number;
+} {
+  const envUrl = process.env.FLARESOLVERR_URL?.trim() || "";
+  const enabled =
+    settings.flaresolverr_enabled !== undefined
+      ? settings.flaresolverr_enabled === "1"
+      : Boolean(envUrl);
+  const url = settings.flaresolverr_url?.trim() || envUrl || "http://127.0.0.1:8191";
+  const timeoutMs =
+    parsePositiveInt(settings.flaresolverr_timeout_ms) ??
+    parsePositiveInt(process.env.FLARESOLVERR_TIMEOUT_MS) ??
+    60000;
+  return { enabled, url, timeoutMs };
+}
+
 export function getAvailableFetchEngines(): FetchEngineInfo[] {
   const settings = loadFetcherSettings();
+  const flare = resolveFlareSolverrSettings(settings);
   return [
     {
       id: "impit",
@@ -115,6 +141,12 @@ export function getAvailableFetchEngines(): FetchEngineInfo[] {
       name: "Browserless",
       description: "私有化或云端 Browserless Chrome 服务",
       enabled: settings.browserless_enabled === "1" && Boolean(settings.browserless_url?.trim()),
+    },
+    {
+      id: "flaresolverr",
+      name: "FlareSolverr",
+      description: "人机验证求解网关，专治 Cloudflare 5 秒盾 / Turnstile、DDoS-GUARD 等拦截（仅在单独指定时生效，不参与自动调度）",
+      enabled: flare.enabled && Boolean(flare.url),
     },
   ];
 }
@@ -261,6 +293,26 @@ async function fetchWithSingleEngine(
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "未知错误";
         logError(`Browserless 抓取失败: ${message}`);
+        throw new Error(message);
+      }
+    }
+    case "flaresolverr": {
+      const flare = resolveFlareSolverrSettings(settings);
+      if (!flare.enabled || !flare.url) {
+        throw new Error("指定的抓取工具 (FlareSolverr) 当前未启用或配置不完整");
+      }
+      try {
+        log(`尝试使用 FlareSolverr 求解抓取: ${url}`);
+        const fetcher = new FlareSolverrFetcher(flare.url, flare.timeoutMs);
+        const res = assertNotBlocked(
+          await fetcher.fetch(url, headers, (warn) => log(warn)),
+          "FlareSolverr"
+        );
+        log("FlareSolverr 抓取成功");
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "未知错误";
+        logError(`FlareSolverr 抓取失败: ${message}`);
         throw new Error(message);
       }
     }
@@ -467,6 +519,7 @@ export async function fetchHtml(
   }
 
   const errors: string[] = [];
+  // 注意：flaresolverr 每次求解均启动真实浏览器且默认串行，仅在显式指定时使用，不加入 auto 自动调度
   const autoCandidates: Array<{
     id: Exclude<FetchEngine, "auto">;
     label: string;

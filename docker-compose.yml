@@ -14,6 +14,9 @@ services:
       - NODE_ENV=production
       - DB_PATH=${DB_PATH:-/app/data/data.db}
       - PORT=3001
+      - FLARESOLVERR_URL=${FLARESOLVERR_URL:-}
+      - FLARESOLVERR_TIMEOUT_MS=${FLARESOLVERR_TIMEOUT_MS:-60000}
+      - FLARESOLVERR_CONCURRENCY=${FLARESOLVERR_CONCURRENCY:-1}
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:3001/api/health" ]
       interval: 30s

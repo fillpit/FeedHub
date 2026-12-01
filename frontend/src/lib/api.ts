@@ -173,6 +173,9 @@ export const api = {
     kitesurf_enabled?: string;
     kitesurf_url?: string;
     kitesurf_token?: string;
+    flaresolverr_enabled?: string;
+    flaresolverr_url?: string;
+    flaresolverr_timeout_ms?: string;
   }>("/settings"),
   updateSiteSettings: (data: {
     site_title?: string;
@@ -193,6 +196,9 @@ export const api = {
     kitesurf_enabled?: string;
     kitesurf_url?: string;
     kitesurf_token?: string;
+    flaresolverr_enabled?: string;
+    flaresolverr_url?: string;
+    flaresolverr_timeout_ms?: string;
   }) =>
     request<{
       site_title: string;
@@ -210,6 +216,9 @@ export const api = {
       kitesurf_enabled?: string;
       kitesurf_url?: string;
       kitesurf_token?: string;
+      flaresolverr_enabled?: string;
+      flaresolverr_url?: string;
+      flaresolverr_timeout_ms?: string;
     }>("/settings", {
       method: "PUT",
       body: JSON.stringify(data),
@@ -241,6 +250,11 @@ export const api = {
     }),
   testKitesurfConnection: (data: { kitesurf_url: string; kitesurf_token: string }) =>
     request<{ success: boolean; message: string }>("/settings/kitesurf/test", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  testFlareSolverrConnection: (data: { flaresolverr_url: string }) =>
+    request<{ success: boolean; version?: string; message: string }>("/settings/flaresolverr/test", {
       method: "POST",
       body: JSON.stringify(data),
     }),

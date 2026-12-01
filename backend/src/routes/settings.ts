@@ -4,6 +4,7 @@ import { testRedisConnection, clearCacheServiceInstance } from "../services/cach
 import { testCdpConnection } from "../services/cdp";
 import { BrowserlessFetcher } from "../services/browserless-fetcher";
 import { KitesurfFetcher } from "../services/kitesurf-fetcher";
+import { FlareSolverrFetcher } from "../services/flaresolverr-fetcher";
 
 const settings = new Hono();
 
@@ -26,6 +27,9 @@ export interface SiteSettings {
   kitesurf_enabled?: string;
   kitesurf_url?: string;
   kitesurf_token?: string;
+  flaresolverr_enabled?: string;
+  flaresolverr_url?: string;
+  flaresolverr_timeout_ms?: string;
 }
 
 const DEFAULTS: SiteSettings = {
@@ -47,12 +51,15 @@ const DEFAULTS: SiteSettings = {
   kitesurf_enabled: "0",
   kitesurf_url: "",
   kitesurf_token: "",
+  flaresolverr_enabled: "0",
+  flaresolverr_url: "http://127.0.0.1:8191",
+  flaresolverr_timeout_ms: "60000",
 };
 
 // 获取所有站点设置
 settings.get("/", (c) => {
   const db = getDb();
-  const rows = db.prepare("SELECT key, value FROM system_settings WHERE key LIKE 'site_%' OR key LIKE 'editor_%' OR key = 'registration_policy' OR key LIKE 'redis_%' OR key LIKE 'cdp_%' OR key LIKE 'browserless_%' OR key LIKE 'cloak_%' OR key LIKE 'lightpanda_%' OR key LIKE 'kitesurf_%'").all() as { key: string; value: string }[];
+  const rows = db.prepare("SELECT key, value FROM system_settings WHERE key LIKE 'site_%' OR key LIKE 'editor_%' OR key = 'registration_policy' OR key LIKE 'redis_%' OR key LIKE 'cdp_%' OR key LIKE 'browserless_%' OR key LIKE 'cloak_%' OR key LIKE 'lightpanda_%' OR key LIKE 'kitesurf_%' OR key LIKE 'flaresolverr_%'").all() as { key: string; value: string }[];
   const result: Record<string, string> = { ...DEFAULTS };
   for (const row of rows) {
     result[row.key] = row.value;
@@ -126,6 +133,15 @@ settings.put("/", async (c) => {
     if (body.kitesurf_token !== undefined) {
       upsert.run("kitesurf_token", body.kitesurf_token);
     }
+    if (body.flaresolverr_enabled !== undefined) {
+      upsert.run("flaresolverr_enabled", body.flaresolverr_enabled);
+    }
+    if (body.flaresolverr_url !== undefined) {
+      upsert.run("flaresolverr_url", body.flaresolverr_url);
+    }
+    if (body.flaresolverr_timeout_ms !== undefined) {
+      upsert.run("flaresolverr_timeout_ms", body.flaresolverr_timeout_ms);
+    }
   });
   tx();
 
@@ -133,7 +149,7 @@ settings.put("/", async (c) => {
   clearCacheServiceInstance();
 
   // 返回更新后的全部设置
-  const rows = db.prepare("SELECT key, value FROM system_settings WHERE key LIKE 'site_%' OR key LIKE 'editor_%' OR key = 'registration_policy' OR key LIKE 'redis_%' OR key LIKE 'cdp_%' OR key LIKE 'browserless_%' OR key LIKE 'cloak_%' OR key LIKE 'lightpanda_%' OR key LIKE 'kitesurf_%'").all() as { key: string; value: string }[];
+  const rows = db.prepare("SELECT key, value FROM system_settings WHERE key LIKE 'site_%' OR key LIKE 'editor_%' OR key = 'registration_policy' OR key LIKE 'redis_%' OR key LIKE 'cdp_%' OR key LIKE 'browserless_%' OR key LIKE 'cloak_%' OR key LIKE 'lightpanda_%' OR key LIKE 'kitesurf_%' OR key LIKE 'flaresolverr_%'").all() as { key: string; value: string }[];
   const result: Record<string, string> = { ...DEFAULTS };
   for (const row of rows) {
     result[row.key] = row.value;
@@ -256,6 +272,30 @@ settings.post("/kitesurf/test", async (c) => {
     return c.json({
       success: false,
       message: `无法连接至 Cloudflare Kitesurf 服务: ${err instanceof Error ? err.message : "连接失败"}`
+    });
+  }
+});
+
+// 测试 FlareSolverr 人机验证求解服务连接
+settings.post("/flaresolverr/test", async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { flaresolverr_url?: string };
+    const url = body.flaresolverr_url?.trim() || process.env.FLARESOLVERR_URL?.trim() || "";
+    if (!url) {
+      return c.json({ success: false, message: "FlareSolverr 服务地址不能为空" }, 400);
+    }
+
+    const fetcher = new FlareSolverrFetcher(url);
+    const { version } = await fetcher.testConnection();
+    return c.json({
+      success: true,
+      version,
+      message: `连接成功！FlareSolverr 接口就绪: ${fetcher.apiEndpoint}`
+    });
+  } catch (err: unknown) {
+    return c.json({
+      success: false,
+      message: `无法连接至 FlareSolverr 服务: ${err instanceof Error ? err.message : "连接失败"}`
     });
   }
 });

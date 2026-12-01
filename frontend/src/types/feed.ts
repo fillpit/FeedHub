@@ -73,7 +73,8 @@ export type FetchEngine =
   | "cloak"
   | "lightpanda"
   | "cdp"
-  | "browserless";
+  | "browserless"
+  | "flaresolverr";
 
 export interface FetchEngineInfo {
   id: FetchEngine;
